@@ -57,7 +57,7 @@ def state_response():
             'version': paths.VERSION, 'is_win': paths.IS_WIN,
             'update': dict(catalog.UPDATE_INFO, install=selfupdate.status()),
             'recipe_notices': catalog.recipe_notices(), 'recipes_remote': catalog.RECIPE_REMOTE,
-            'preflight': runtime.preflight(), 'scan': {'state': scan.SCAN.get('state'), 'ts': scan.SCAN.get('ts'), 'roots': scan.SCAN.get('roots', [])},
+            'preflight': runtime.preflight(reconcile=False), 'scan': {'state': scan.SCAN.get('state'), 'ts': scan.SCAN.get('ts'), 'roots': scan.SCAN.get('roots', [])},
             'clients': harness.clients_available(),
             'custom_templates': builders.CUSTOM_TEMPLATES}
 
@@ -123,8 +123,21 @@ def _settings(cfg):
     return dict(values, ok=True)
 
 
+def _with_default_gpus(cfg):
+    """An API caller that sends no `gpus` gets the daemon's default card from
+    the preflight that knows which cards this launcher's own engines hold."""
+    if cfg.get('gpus') is not None:
+        return cfg
+    model = catalog.find_model(cfg.get('model_id') or cfg.get('model') or '')
+    recipe = ((model or {}).get('recipes') or {}).get(cfg.get('engine')) if model else None
+    if not recipe:
+        return cfg
+    from .builders import common
+    return dict(cfg, gpus=common.default_gpus(recipe, runtime.preflight()))
+
+
 def _preview(cfg):
-    cfg = dict(cfg, dry_run=True)
+    cfg = _with_default_gpus(dict(cfg, dry_run=True))
     built = builders.build(cfg)
     if not built.get('error'):
         built['harness_line'] = harness.harness_line(cfg, built)
@@ -132,6 +145,7 @@ def _preview(cfg):
 
 
 def _launch(cfg):
+    cfg = _with_default_gpus(cfg)
     built = builders.build(cfg)
     if built.get('error'):
         return built, 400  # build() attaches error_code/title/next step when it knows the cause
@@ -168,12 +182,14 @@ def _launch(cfg):
             return launch_errors.error_body(launch_errors.gpu_no_access(g, device.get('render')), id=built['rid']), 409
         if device.get('busy'):
             with LOCK:
-                owner = next((e['id'] for e in runtime.RUNNING.values()
-                              if e.get('status') in runtime.LIVE_STATES and g in (e.get('gpus') or [])), '')
+                held = next((e for e in runtime.RUNNING.values()
+                             if e.get('status') in runtime.HOLDING_STATES and g in (e.get('gpus') or [])), {})
+                owner = held.get('id', '')
             stop_id = next((f['id'] for f in check.get('foreign') or []
                             if f.get('id') and g in (f.get('gpus') or [])), '')
             return launch_errors.error_body(
                 launch_errors.gpu_busy(g, device.get('busy_by') or '', owner=owner, stop_id=stop_id,
+                                       owner_state=held.get('status') or '',
                                        free_gpus=free, model_id=cfg.get('model_id'), engine=built['engine'],
                                        path=cfg.get('custom_path')), id=built['rid']), 409
     if (not cfg.get('pull') and not built['native'] and not built.get('docker_sock')
@@ -185,9 +201,12 @@ def _launch(cfg):
         except launch_errors.LaunchFailure as exc:
             return launch_errors.error_body(exc, id=built['rid']), 409
         if not present:
+            # the numbers a yes would commit to: the registry's own compressed
+            # size, the estimate unpacked, and what is free where it lands
+            facts = runtime.image_facts(built['effective_binary'])
             return launch_errors.error_body(launch_errors.image_not_pulled(
                 built['effective_binary'], cfg.get('model_id') or cfg.get('model') or '', built['engine'],
-                path=cfg.get('custom_path')),
+                path=cfg.get('custom_path'), facts=facts, target_sock=built.get('docker_sock') or ''),
                 id=built['rid']), 409
     try:
         rid = runtime.launch(cfg, built)
@@ -224,7 +243,7 @@ def _harness(cfg):
     with LOCK:
         entry = runtime.RUNNING.get(cfg.get('id', ''))
         if not entry:
-            entry = next((e for e in runtime.RUNNING.values() if e.get('port') == runtime.parse_port(cfg.get('port', 8000))), None)
+            entry = runtime.entry_for_port(runtime.parse_port(cfg.get('port', 8000)))
         entry = dict(entry) if entry else None
     if not entry or entry.get('status') != 'running':
         raise ValueError('Choose a ready server to open a client.')

@@ -41,8 +41,8 @@ Stdlib only, Python 3.9+, no GUI dependencies. Installed as
 | `b70 launch <model>` | launch a recipe and wait for the OpenAI endpoint |
 | `b70 launch` | interactive picker on a TTY: model → engine (only when there is a choice) → one summary line, Enter launches (see [The picker](#the-picker)) |
 | `b70 launch <path>` | serve any artifact under a scan root (`__custom__` recipe) |
-| `b70 stop [rid]` | stop an engine (`--all` for everything; no arg = the only running one; nothing running = exit 0) |
-| `b70 status` | GPUs (draw/cap/temp/busy %/VRAM) + engines (status, load time, tok/s, tokens) |
+| `b70 stop [rid]` | stop an engine (`--all` for everything; no arg = the only running one; nothing running = exit 0). Waits up to 3 min for a GPU container to exit and reports what really happened, not the end of the wait |
+| `b70 status` | GPUs (draw/cap/temp/busy %/VRAM) + engines (status, load time, tok/s, tokens). An engine that is `stopping` or `stop_failed` still holds its port and GPU: a `blocks port …, GPU …` line names it and the command that clears it (`b70 stop <id>`) |
 | `b70 monitor` | live dashboard on a TTY; one snapshot when piped (`-f` streams, `--once` single) |
 | `b70 logs <rid>` | engine log tail (`-f` follow by byte offset, `-n` lines, default 60) |
 | `b70 test [rid|port] [prompt]` | smoke prompt end-to-end; latency + approx tok/s (`--show-thinking` also prints the reasoning text) |
@@ -176,7 +176,9 @@ b70 launch qwen38-27b --dry-run            # resolved cmd/env/warnings, nothing 
 b70 launch qwen36-35b --no-wait            # fire-and-forget; poll with b70 status
 b70 launch nemotron-35 --timeout 1800      # bigger engines need longer than 900s
 b70 launch qwen36-35b -e vllm --attach     # keep waiting for a launch that is still loading
-b70 launch qwen36-35b -e vllm --pull       # download the pinned engine image first if it is missing
+b70 launch qwen36-35b -e vllm --pull       # get the pinned engine image first if it is missing
+b70 launch qwen38-27b-sc5 -e exl3 --pull   # copied from the main Docker store when it is there
+b70 launch qwen36-35b -e vllm --pull-anyway  # same, even on a nearly full Docker disk
 ```
 
 Flags → API fields (`docs/api.md`): `--ctx`→`ctx` · `--port`→`port` ·
@@ -198,8 +200,18 @@ to off and says why in the warnings; `--cache on` forces it back on, with a
 warning.
 
 GPU defaulting follows the recipe: `gpus`/`tp`/dual-card kinds send `[0,1]`,
-everything else `[0]`. `--gpus` accepts card numbers (`0`, `1`, `0,1`, `2,3` on a
-four-card host; 0-7) or `both`. Multi-card launches warn when the cards sit on
+everything else the machine's default card — the first free B70 that does not
+drive the desktop, so a monitor on GPU 0 no longer sends a single-card launch
+there; the desktop card is used only when it is the only free one. The CLI
+default, the interactive picker and the app's preselected card are that same
+choice. Pressing `o` in the picker shows
+which card drives the display. `--gpus` accepts card numbers (`0`, `1`, `0,1`,
+`2,3` on a four-card host; 0-7) or `both`. Launching on a display card caps
+`--gpu-memory-utilization` to leave the desktop's VRAM plus ~1 GiB untouched
+and, when that cap leaves less than the recipe was tuned for, prints one
+warning before the launch starts: the desktop VRAM in use, that the recipe's
+context may not fit, and the free card to use instead (`-g 1`). An explicit
+`--ctx` is never lowered. Multi-card launches warn when the cards sit on
 different or narrow PCIe links (see `pcie_links` in `docs/api.md`).
 
 A launch waits until the daemon reports the engine's `/v1/models` answering
@@ -208,6 +220,20 @@ the engine log — or, on a first launch, `pulling image <image> · <progress>`
 while the recipe's engine image is downloaded (once per image; `b70 stop`
 cancels it). `--timeout` bounds the wait; `--no-wait` skips it. Ctrl+C never
 kills the engine — it detaches and prints the follow-up commands.
+
+A missing engine image is never downloaded unasked, and the question carries
+the numbers: the registry's own compressed size, the space it takes unpacked
+(an estimate, about four times the download) and the free space of the Docker
+store that would receive it. When that store is the isolated EXL3 daemon's own
+and the same pinned digest already sits in the main Docker store, the image is
+copied (`docker save | docker load`, shown as `pulling image … copied`) instead
+of downloaded. A pull or copy that would leave the store under 10 GiB or under
+10% of the disk free is refused with the shortfall named; `--pull-anyway` goes
+ahead anyway.
+
+A recorded load time starts when the engine process or container starts, not
+when the launch was accepted, so an image download is never counted as load
+time in `b70 status` or in the "usually loads in about …" estimate.
 
 ### When a launch fails
 
@@ -303,7 +329,14 @@ local agents an OpenAI client.
 - `b70 test` reports the answer and the reasoning text separately and exits 1
   when the engine returned reasoning only.
 - `b70 stop` understands "starting" engines too: mid-load launches are
-  cancelled cleanly.
+  cancelled cleanly. It also picks up `stopping` and `stop_failed` engines, so a stop that
+  failed can be repeated: with `--all`, or with no argument when nothing else
+  is running (a single live engine is the no-argument target; a stuck leftover
+  never hides it). An entry whose
+  container or process is already gone is cleared on the next status call or
+  launch and never blocks a port or a GPU.
+- `b70 test <id>` posts the id it resolved, so it never tests another server
+  that reused the port; `b70 test <port>` goes to the live server on that port.
 - `b70 recipes-update <model>` without `-e` updates that model's engines one
   by one; it never applies the whole catalog. `-e` without a model is a usage
   error.

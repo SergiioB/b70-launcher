@@ -1,0 +1,389 @@
+"""Engine images: how big a pull is, where it lands, and whether a copy of it
+is already on this computer.
+
+The numbers are measured, not assumed:
+
+* the compressed size comes from the registry's own manifest, asked with an
+  anonymous token (ghcr.io and Docker Hub hand one out) and summed over the
+  linux/amd64 layers;
+* the space it takes unpacked is an estimate — Docker unpacks every layer, and
+  on these engine images that costs about 3.5-4.5x the compressed bytes
+  (measured on a 2x B70 desktop: vllm-xpu 4.6 -> 15.3 GB, llama.cpp 4.0 ->
+  16.1 GB, exl3 7.2 -> 31.8 GB), so 4x is used and every sentence that shows
+  the number says it is one;
+* the free space is read from the store that will receive the image, named by
+  `docker info --format {{.DockerRootDir}}` on that socket — the isolated EXL3
+  daemon has a store of its own, which is why a pull can fill a different disk
+  than the user expects;
+* a copy is offered when the same digest already sits in the main Docker
+  store: an image `docker images` lists there is invisible to the isolated
+  daemon, and saying "it is not on this computer" would be false.
+
+Nothing here raises for a missing network or a Docker that will not answer: a
+caller that only wants a number gets ``None`` and says "unknown". The registry
+is asked in a background thread and only waited for ``PROBE_WAIT_S`` seconds,
+so a request thread is never parked on the internet; results are cached per
+image for ``SIZE_TTL_S``.
+"""
+import json
+import re
+import shutil
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+# what a registry may answer with: an index/list, or a manifest
+ACCEPT = ", ".join((
+    "application/vnd.oci.image.index.v1+json",
+    "application/vnd.docker.distribution.manifest.list.v2+json",
+    "application/vnd.oci.image.manifest.v1+json",
+    "application/vnd.docker.distribution.manifest.v2+json",
+))
+INDEX_TYPES = ("application/vnd.oci.image.index.v1+json",
+               "application/vnd.docker.distribution.manifest.list.v2+json")
+PLATFORM = ("linux", "amd64")
+
+UNPACK_FACTOR = 4.0          # compressed -> unpacked, the honest middle of 3.5-4.5x
+MIN_FREE_BYTES = 10 * 1073741824   # never leave less than 10 GiB …
+MIN_FREE_FRACTION = 0.10           # … or less than 10% of the disk
+PROBE_WAIT_S = 3.5           # how long a caller waits for the registry (tests set 0)
+HTTP_TIMEOUT_S = 6
+SIZE_TTL_S = 6 * 3600        # a digest's size never changes
+FAIL_TTL_S = 300             # ask again in five minutes after a failed probe
+USER_AGENT = "b70-launcher"
+
+_SIZE_CACHE = {}             # image reference -> (epoch, {"compressed_bytes", …} | None)
+_PENDING = {}                # image reference -> the probe thread
+_LOCK = threading.Lock()
+
+
+# ---------------------------------------------------------------- references
+
+def split_reference(image):
+    """``host/repo:tag@sha256:…`` -> ``(host, repo, reference)``.
+
+    Docker Hub's implied host is registry-1.docker.io and its single-name
+    repositories live under ``library/``. The reference is the digest when the
+    image pins one — the registry serves the same manifest for it and a digest
+    can never be re-pointed at a different build."""
+    text = str(image or "").strip()
+    if not text:
+        raise ValueError("empty image reference")
+    name, _, digest = text.partition("@")
+    head, sep, tag = name.rpartition(":")
+    if not head or "/" in tag:      # no tag, or a registry port that is not one
+        head, tag = name, ""
+    parts = head.split("/")
+    if len(parts) > 1 and ("." in parts[0] or ":" in parts[0] or parts[0] == "localhost"):
+        host, repo = parts[0], "/".join(parts[1:])
+    else:
+        host, repo = "registry-1.docker.io", head
+        if "/" not in repo:
+            repo = "library/" + repo
+    if not repo:
+        raise ValueError(f"not an image reference: {image!r}")
+    return host, repo, (f"{tag}@{digest}" if tag and digest else digest or tag or "latest")
+
+
+def scheme(host):
+    """Loopback registries are plain HTTP (a test server, a mirror); the rest
+    of the world is HTTPS."""
+    host = str(host or "").split(":")[0]
+    return "http" if host in ("127.0.0.1", "localhost", "::1") else "https"
+
+
+def registry_label(image):
+    """The registry a user recognises: 'Docker Hub' for the implied one."""
+    try:
+        host, _repo, _ref = split_reference(image)
+    except ValueError:
+        return "Docker Hub"
+    return "Docker Hub" if host == "registry-1.docker.io" else host
+
+
+# ---------------------------------------------------------------- registry
+
+class _Unauthorized(Exception):
+    """A 401 with the challenge that says how to get a token."""
+
+    def __init__(self, challenge):
+        self.challenge = challenge or ""
+        super().__init__(challenge or "unauthorized")
+
+
+def _json(url, timeout, token=None):
+    headers = {"Accept": ACCEPT, "User-Agent": USER_AGENT}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    request = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return json.loads(response.read(4 << 20))
+
+
+def _token(challenge, timeout):
+    """An anonymous pull token from a ``WWW-Authenticate: Bearer …`` challenge."""
+    kind, _, rest = str(challenge or "").partition(" ")
+    if kind.lower() != "bearer":
+        return None
+    params = dict(re.findall(r'(\w+)="([^"]*)"', rest))
+    realm = params.get("realm")
+    if not realm:
+        return None
+    query = {k: params[k] for k in ("service", "scope") if params.get(k)}
+    url = realm + ("?" + urllib.parse.urlencode(query) if query else "")
+    try:
+        doc = _json(url, timeout)
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+    return doc.get("token") or doc.get("access_token")
+
+
+def _manifest(base, repo, reference, timeout):
+    """The manifest document for exactly this reference (token retry on 401)."""
+    url = f"{base}/v2/{repo}/manifests/{urllib.parse.quote(str(reference), safe=':')}"
+    try:
+        return _json(url, timeout)
+    except urllib.error.HTTPError as exc:
+        challenge = (exc.headers or {}).get("WWW-Authenticate") if exc.headers else None
+        exc.close()
+        if exc.code != 401:
+            raise
+        token = _token(challenge, timeout)
+        if not token:
+            raise
+        return _json(url, timeout, token=token)
+
+
+def _pick_platform(doc):
+    """The linux/amd64 descriptor of an index/list, or None."""
+    for entry in doc.get("manifests") or []:
+        platform = entry.get("platform") or {}
+        if (platform.get("os"), platform.get("architecture")) == PLATFORM:
+            return entry
+    return None
+
+
+def compressed_bytes(image, timeout=None):
+    """Sum of the linux/amd64 layer sizes from the registry's manifest, or
+    None when the registry cannot be asked (offline, private, rate-limited).
+    Never raises: a size is a convenience, not a requirement."""
+    timeout = HTTP_TIMEOUT_S if timeout is None else timeout
+    try:
+        host, repo, reference = split_reference(image)
+        base = f"{scheme(host)}://{host}"
+        doc = _manifest(base, repo, reference, timeout)
+        if doc.get("mediaType") in INDEX_TYPES or "manifests" in doc:
+            picked = _pick_platform(doc)
+            if not picked:
+                return None
+            doc = _manifest(base, repo, picked.get("digest") or "", timeout)
+        layers = [layer for layer in (doc.get("layers") or []) if isinstance(layer, dict)]
+        if not layers:
+            return None
+        total = sum(int(layer.get("size") or 0) for layer in layers)
+        return total or None
+    except Exception:  # noqa: BLE001 — see the docstring
+        return None
+
+
+def _probe(key):
+    """Ask the registry once, in a thread, and cache either the number or the
+    fact that it could not be had."""
+    value = None
+    try:
+        found = compressed_bytes(key)
+        if found:
+            value = {"compressed_bytes": found, "registry": registry_label(key)}
+    except Exception:  # noqa: BLE001 — an unaskable registry is not an error here
+        value = None
+    ttl = SIZE_TTL_S if value else FAIL_TTL_S
+    with _LOCK:
+        _SIZE_CACHE[key] = (time.time(), value, ttl)
+        _PENDING.pop(key, None)
+
+
+def size(image, wait=None):
+    """``{"compressed_bytes", "registry"}`` for an image, or None while unknown.
+
+    The registry is asked in a background thread; the caller waits at most
+    ``wait`` seconds (``PROBE_WAIT_S`` by default, 0 disables the network and
+    answers from the cache only)."""
+    key = str(image or "")
+    if not key:
+        return None
+    wait = PROBE_WAIT_S if wait is None else max(0.0, float(wait))
+    with _LOCK:
+        hit = _SIZE_CACHE.get(key)
+        if hit and time.time() - hit[0] < hit[2]:
+            return dict(hit[1]) if hit[1] else None
+        if hit:  # expired: probe again, still answer from what we have
+            stale = dict(hit[1]) if hit[1] else None
+        else:
+            stale = None
+        thread = _PENDING.get(key)
+        if thread is None and wait > 0:
+            thread = threading.Thread(target=_probe, args=(key,), daemon=True,
+                                      name=f"image-size-{key[:24]}")
+            _PENDING[key] = thread
+            thread.start()
+    if thread is not None and wait > 0:
+        thread.join(wait)
+    with _LOCK:
+        hit = _SIZE_CACHE.get(key)
+    if hit and hit[1]:
+        return dict(hit[1])
+    return stale
+
+
+def unpacked_estimate(compressed):
+    """What an image of ``compressed`` bytes plausibly takes unpacked."""
+    try:
+        return int(round(float(compressed or 0) * UNPACK_FACTOR))
+    except (TypeError, ValueError):
+        return None
+
+
+# ---------------------------------------------------------------- disk
+
+def _docker_cmd(sock=""):
+    sock = str(sock or "")
+    if sock.startswith("unix://"):
+        return ["docker", "-H", sock]
+    return ["docker"] + (["-H", f"unix://{sock}"] if sock else [])
+
+
+def docker_root(sock="", timeout=8):
+    """Docker's image store folder on that socket, or None when it will not say."""
+    try:
+        result = subprocess.run(_docker_cmd(sock) + ["info", "--format", "{{.DockerRootDir}}"],
+                                capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    root = result.stdout.strip()
+    return root if result.returncode == 0 and root else None
+
+
+def usage(root):
+    """``(total, free)`` bytes of the filesystem holding ``root``, walking up to
+    the first existing parent; ``(None, None)`` when no path is reachable."""
+    if not root:
+        return None, None
+    path = Path(str(root)).expanduser()
+    while not path.exists() and path != path.parent:
+        path = path.parent
+    try:
+        found = shutil.disk_usage(str(path))
+    except OSError:
+        return None, None
+    return found.total, found.free
+
+
+def store(sock="", fallback_root=None):
+    """``(root, total, free)`` of the disk that will receive an image pulled on
+    ``sock``. ``fallback_root`` names the store of a daemon that is not up yet
+    (the isolated EXL3 dockerd only runs during a launch)."""
+    root = docker_root(sock) or fallback_root
+    if not root:
+        return None, None, None
+    total, free = usage(root)
+    return str(root), total, free
+
+
+def floor_bytes(total):
+    """How much free space must be left after a pull: the larger of 10 GiB and
+    10% of the disk, so neither a small fast disk nor a large one is filled."""
+    return max(MIN_FREE_BYTES, int(round((total or 0) * MIN_FREE_FRACTION)))
+
+
+def verdict(need_bytes, total, free):
+    """Would ``need_bytes`` on this disk leave room to keep working?"""
+    out = {"need_bytes": need_bytes, "total_bytes": total, "free_bytes": free,
+           "after_bytes": None, "floor_bytes": None, "ok": None, "known": False}
+    if not need_bytes or total is None or free is None:
+        return out
+    floor = floor_bytes(total)
+    after = free - need_bytes
+    out.update(after_bytes=after, floor_bytes=floor, ok=after >= floor, known=True)
+    return out
+
+
+# ---------------------------------------------------------------- local copies
+
+def has_image(image, sock="", timeout=15):
+    """``{"id", "size_bytes"}`` when that daemon holds this exact reference,
+    else None. A digest-pinned reference matches the digest, so a different
+    build under the same tag is not a copy."""
+    try:
+        result = subprocess.run(_docker_cmd(sock) + ["image", "inspect", "--format",
+                                                    "{{.Id}} {{.Size}}", str(image)],
+                                capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    parts = result.stdout.strip().split()
+    if not parts:
+        return None
+    size = None
+    if len(parts) > 1:
+        try:
+            size = int(parts[1])
+        except ValueError:
+            size = None
+    return {"id": parts[0], "size_bytes": size}
+
+
+def copy_source(image, target_sock, main_sock="", timeout=15):
+    """The main Docker store an image can be copied from, or None.
+
+    ``target_sock`` is the socket the launch will run on; when it is the main
+    daemon there is nothing to copy. Otherwise this is the check that keeps an
+    isolated daemon from claiming an image is "not on this computer" while
+    ``docker images`` lists it."""
+    if not target_sock:
+        return None
+    found = has_image(image, main_sock, timeout=timeout)
+    if not found:
+        return None
+    return {"socket": main_sock, "id": found.get("id"), "size_bytes": found.get("size_bytes")}
+
+
+# ---------------------------------------------------------------- one plan
+
+def plan(image, sock="", copy_from=None, fallback_root=None, wait=None, local_size=None):
+    """What getting ``image`` onto this computer costs, in numbers.
+
+    ``copy_from`` is the socket of the main Docker store that already holds it
+    (see :func:`copy_source`); then nothing is downloaded and the size on disk
+    is Docker's own, exact. Otherwise the compressed size comes from the
+    registry and the unpacked size is the documented estimate.
+    """
+    out = {"image": str(image or ""), "copy_from": copy_from, "compressed_bytes": None,
+           "unpacked_bytes": None, "estimate": copy_from is None, "registry": None,
+           "store": None, "total_bytes": None, "free_bytes": None, "after_bytes": None,
+           "floor_bytes": None, "ok": None, "known": False}
+    if copy_from is not None:
+        local_bytes = local_size
+        if not local_bytes:
+            found = has_image(image, copy_from)
+            local_bytes = (found or {}).get("size_bytes")
+        if local_bytes:
+            out["unpacked_bytes"] = local_bytes
+            out["estimate"] = False
+    else:
+        sized = size(image, wait=wait)
+        if sized:
+            out["registry"] = sized.get("registry")
+            out["compressed_bytes"] = sized.get("compressed_bytes")
+            out["unpacked_bytes"] = unpacked_estimate(sized.get("compressed_bytes"))
+    try:
+        root, total, free = store(sock, fallback_root)
+    except Exception:  # noqa: BLE001 — a store we cannot read is "unknown", not a failure
+        root, total, free = None, None, None
+    out.update(store=root, total_bytes=total, free_bytes=free)
+    out.update(verdict(out["unpacked_bytes"], total, free))
+    return out

@@ -101,10 +101,13 @@ class TestReadinessGating(LauncherStateCase):
             self.assertTrue(out["error"], status)
             self.assertIsNone(out.get("http_status"), status)
             self.assertEqual(hits, [], status)
-            # the CLI `b70 ask` form resolves by port and gets the same gate
-            out = ask({"port": port})
-            self.assertFalse(out["ok"], status)
-            self.assertEqual(hits, [], status)
+            # the CLI `b70 ask` form resolves by port and gets the same gate,
+            # for an entry that still owns the port; an exited one no longer
+            # does (see test_stopped_entry_never_answers_for_a_reused_port)
+            if status != "exited":
+                out = ask({"port": port})
+                self.assertFalse(out["ok"], status)
+                self.assertEqual(hits, [], status)
             del runtime.RUNNING[rid]
 
     def test_untracked_port_is_still_probed_honestly(self):

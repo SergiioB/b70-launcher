@@ -20,6 +20,7 @@ points, not implementation:
 | `scan.py` | disk scan, artifact detection/quant pinning, context resolution |
 | `hardware.py` | GPU preflight (device list, per-kind blockers, busy attribution), power/VRAM probes |
 | `launch_errors.py` | why a launch failed: one `LaunchFailure` per cause (code, title, message, next steps). Docker, port and GPU checks, engine-log classification, load-timeout wording, image-pull progress. `cli.py` and `web/index.html` render its fields and classify nothing themselves |
+| `images.py` | engine-image facts: the compressed size from the registry manifest (anonymous token, linux/amd64 layers, cached per image), the estimate unpacked, the free space of the store that would receive it (`docker info --format {{.DockerRootDir}}` on that socket), and whether the same digest already sits in the main Docker store (an image the isolated daemon can copy instead of downloading) |
 | `downloads.py` | Hugging Face download plan / confirm / cancel / worker |
 | `builders/` | launch command construction: `common.py`, `ovms.py`, `vllm.py`, `llamacpp.py`, `exl3.py`, `strata.py` |
 | `runtime.py` | server state machine, launch/stop/adopt, snapshots, preflight entry point |
@@ -109,7 +110,10 @@ recipe snapshot — `quant`, `variant`, `found_name`, `custom`, `recipe_ver`,
 `/v1/models`). These fields never change after launch: later catalog, scan
 or settings edits do not rewrite an existing session (`served_name` is the
 one exception — the engine reports it at first ready). `image` is the container
-image the entry runs.
+image the entry runs. `engine_started_at` is when the engine process or
+container actually started (a download or copy before it is not part of the
+load), and `load_s` — recorded in `load-history.json` and turned into
+`load_expected_s`/`load_last_s` — is `ready_at - engine_started_at`.
 
 A session that stopped says why: `error` (one plain sentence), `error_code`,
 `error_title`, `error_next` (the fix steps), `exitcode` and `log_tail` (the last
@@ -129,11 +133,27 @@ when they apply), `engine_killed` (signal 9), `engine_crash`, `bad_flag`, `file_
 `engine_exited` (`engine_stopped` once the engine had been serving) with the tail and
 `b70 logs <id>`. An engine image that is not in Docker is never downloaded unasked:
 without `pull: true` the launch answers `409` with code `image_not_pulled` (the image,
-the registry, and the `--pull` command) before anything starts; the isolated EXL3
-dockerd is checked inside the launch and ends the entry with the same code. With
-`pull: true`, while the image downloads the entry is `starting` with `phase` `pulling image` and
-`pull: {image, label, note, pct, layers_done, layers_total, detail, started, finished, free_gb}`
-(`pct` is null until Docker reports progress). `first_load_note` is the engine kind's
+the registry, the `--pull` command) before anything starts; the isolated EXL3
+dockerd is checked inside the launch and ends the entry with the same code. The
+message carries the measured numbers — `compressed_bytes` and `unpacked_bytes`
+(the second an estimate, about four times the compressed size) plus `free_bytes`,
+`after_bytes`, `floor_bytes` and `store` for the disk that would receive it —
+and says the size is unknown when the registry cannot be asked (`images.size()`
+answers from a cache and waits at most ~3.5 s for the registry, in a background
+thread). `copy_from` is set when the same pinned digest already sits in the
+main Docker store: an image the isolated EXL3 daemon cannot see is never called
+"not on this computer"; with `pull: true` it is copied (`docker save | docker
+load`) instead of downloaded, and the entry's `pull` block shows
+`mode: "copy"`, `source` (the socket it came from) and the same `pct`/`detail`
+progress. A pull or copy whose estimate would leave the store under 10 GiB or
+under 10% of the disk free is refused with code `disk_low` (the estimate, the
+free space and the shortfall) unless the request sets `pull_anyway: true`.
+With `pull: true`, while the image is fetched the entry is `starting` with
+`phase` `pulling image` and `pull: {image, label, note, pct, layers_done,
+layers_total, detail, started, finished, free_gb, mode, source}` — `pct` is
+null until Docker reports progress, `mode` is `pull` or `copy` and `source` is
+the socket a copy came from.
+`first_load_note` is the engine kind's
 first-load sentence, and `slow_load` — the same four fields, code `load_slow` — is
 present once a load is well past its usual time.
 Preflight is cached for 10 s (`hardware.PREFLIGHT_CACHE`); `runtime.preflight()`
@@ -173,12 +193,19 @@ list of every detected render-node holder —
 show what is on each card. `desktop` rows never mark a card `busy` and are
 never stoppable; `stoppable` marks a non-desktop foreign workload the
 `/api/gpu/stop-client` endpoint will accept (it re-verifies everything
-itself). The default launch card prefers a free non-display B70. When a
-launch still selects a display card (`is_display`, or `desktop_vram_mib` ≥
-512 MiB), `POST /api/build`/`preview` caps `--gpu-memory-utilization` to leave
-the measured desktop footprint plus 1 GiB untouched, steps a non-explicit
-`ctx` down to `ctx_safe`, and emits a warning naming the detected desktop
-VRAM.
+itself). A card counts as a display card when `is_display` is true **or** its
+`desktop_vram_mib` is at least 512 MiB, and `preflight.default.gpus` is the
+first free, accessible B70 that is not one — a display card only when it is the
+only free card. That one choice (`hardware.default_launch_gpus`) is what the
+CLI default, the picker, `POST /api/build` when no `gpus` are sent, and the
+app's preselected card all use. When a launch still selects a display card
+(`is_display`, or `desktop_vram_mib` ≥ 512 MiB), `POST /api/build`/`preview`
+caps `--gpu-memory-utilization` to leave the measured desktop footprint plus
+1 GiB untouched, steps a non-explicit `ctx` down to `ctx_safe`, and — when the
+capped budget is below the recipe's own `gmu` budget — adds a warning that
+names the desktop VRAM in use, says the recipe's context may not fit, and names
+the free non-display card to launch on instead (`-g N`). The same sentence is
+printed by `b70 launch` before it posts the launch.
 
 ### `GET /api/scan`
 
@@ -396,7 +423,9 @@ recipe default, which is `on` unless the recipe sets `prefix_caching: false`; an
 recipe default), `gpus` (list of ints), `power`, `extra`
 (raw engine flags string), `extra_env` (`NAME=value` lines), `mtp` (bool),
 `use_docker` (bool), `dry_run`, `models_dir`, `harness`, `harness_cmd`,
-`no_test`, `pull` (download a missing engine image first; default false), and
+`no_test`, `pull` (download a missing engine image first; default false),
+`pull_anyway` (get it even when the estimate would leave the Docker disk under
+10 GiB or 10% free; implies `pull`), and
 `custom_path` when `model_id` is `"__custom__"`.
 
 Native XeStrata also accepts `reasoning_effort` (`none`, `low`, `medium`, `high`, `xhigh`)
@@ -483,9 +512,13 @@ persistence. EXL3 recipes start their isolated containerd/dockerd first
 is `sudo_required` or `exl3_stack`). When the recipe's image is not on the
 computer, the launch first runs `docker pull` on the pinned reference — never a
 different digest — streams Docker's output into the server log and its progress
-onto the entry (`pull`), and refuses with `docker_*`, `disk_full`, `network`,
-`image_not_found`, `image_auth` or `image_rate_limited` when that fails. `POST
-/api/stop` cancels a running download. An image that is built locally (Strata,
+onto the entry (`pull`), and refuses with `docker_*`, `disk_low`, `network`,
+`image_not_found`, `image_auth` or `image_rate_limited` when that fails. When
+the main Docker store already holds that exact digest the bytes are copied
+instead (`docker save <ref> | docker -H unix://<socket> load`, `pull.mode`
+`"copy"`), so an isolated daemon never re-downloads an image the computer has.
+`POST /api/stop` cancels a running download or copy. An image that is built
+locally (Strata,
 `image_hint`) is not pulled: the launch stops as `image_missing` with the hint.
 Engines always publish on `127.0.0.1` only.
 
@@ -542,10 +575,29 @@ boundary. `false` for an unknown or already finished id.
 ### `POST /api/stop`
 
 `{"id"}` → `{"ok": bool}` (`false` for an unknown id). Containers:
-`docker stop --time 5` then `docker rm` on the recipe's socket, each with a 15 s
-timeout; "No such container" is tolerated. Native processes: `SIGTERM` to the
-process group (or the adopted PID), `SIGKILL` after ~5 s. Records usage, persists
-state; a Docker refusal raises → `400 {"error": "Stop failed: ..."}`.
+`docker stop --time 5` then `docker rm` on the recipe's socket, each bounded by
+60 s (`runtime.DOCKER_STOP_S`: a GPU container's teardown can outlast `--time`);
+"No such container" is tolerated. Native processes: `SIGTERM` to the
+process group (or the adopted PID), `SIGKILL` after ~5 s. A command that fails
+or times out is not the verdict: the container or process is looked at again
+(up to 10 s for a container still exiting), and only one that really still runs
+ends as `stop_failed`; one that is gone is `stopped`. The request therefore can
+take longer than the 15 s default of an API client; `b70` waits up to 180 s.
+Records usage, persists state; a container that still runs raises →
+`400 {"error": "Stop failed: ..."}` and the entry stays `stop_failed`.
+
+An entry in `stopping` or `stop_failed` still holds its port and cards, so
+launches on them are refused with the entry named and its state spelled out
+("is being stopped and has not exited yet", "could not be stopped and is still
+running"; "still loading" is only for `starting`). Once its container or
+process is gone, any `/api/state`, `/api/servers` or launch reconciles it to
+`stopped` and it stops blocking. The check is one `docker inspect` per socket
+with a 3 s bound, shared by the whole `/api/state` request; a Docker that does
+not answer proves nothing, so the entry keeps blocking. After a launcher restart
+such an entry is adopted as `stop_failed` with its `clear_cmd`. `/api/state` and `/api/servers` list such
+entries (`status` `stopping` / `stop_failed`, `phase` the same words) with
+`clear_cmd` (`b70 stop <id>`), and `preflight` counts them as owning their
+card rather than showing a foreign workload.
 
 ### `POST /api/gpu/stop-client`
 
@@ -582,9 +634,13 @@ than signaled.
 completion to `127.0.0.1:<port>` with `temperature 0`, `enable_thinking: false`,
 and `max_tokens` 512 by default (120 s timeout). The `id` is looked up in the
 running table; otherwise the port is used (default 8000). A port outside
-1-65535 → `400`. An id/port resolving to a server that is not `running`
-returns `ok: false` without dialing the endpoint:
-`"Server <id> is <status> (<phase>); the endpoint is not ready yet."`
+1-65535 → `400`. A bare port resolves to the tracked server that owns it now:
+a live one (`running`, then `starting`, `stopping`, `stop_failed`) wins, and a
+`stopped` or `exited` entry left on a port that was reused never answers for it
+(an untracked port is probed as is). An id/port resolving to a server that is
+not `running` returns `ok: false` without dialing the endpoint:
+`"Server <id> is <status> (<phase>); the endpoint is not ready yet."` (the
+phase is left out once it only repeats the status, as for `stopped`).
 
 ```json
 {"ok", "answer", "reasoning", "finish_reason", "http_status", "elapsed_s",

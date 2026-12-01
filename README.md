@@ -56,6 +56,31 @@ b70 usage                    # tokens per agent, today and all time
 b70 stop                     # stop the model
 ```
 
+## Requirements
+
+- Linux, an Intel Arc Pro B70 (PCI ID `8086:e223`, any board partner) and the
+  `xe` kernel driver; your user in the `render` and `video` groups.
+- Python 3.9+ for the launcher itself (standard library only, nothing to pip
+  install).
+- **Docker** for every container engine (vLLM XPU, llama.cpp SYCL, OpenVINO,
+  EXL3). Each recipe pins one engine image and pulls that exact digest, never a
+  floating tag. The image is never downloaded without a yes, and the question
+  states the registry's compressed size, the space it takes unpacked (an
+  estimate, about four times the download: 4.0 GiB → 16.1 GiB for the llama.cpp
+  image, 7.2 GiB → 31.8 GiB for EXL3) and the free space of the Docker store
+  that will receive it. A pull that would leave that store under 10 GiB or
+  under 10% of the disk free is refused with the shortfall named; `--pull-anyway`
+  overrides it. EXL3 keeps its images in a second Docker daemon under
+  `exl3_data_root`, and an image the main Docker store already holds is copied
+  there instead of downloaded again.
+- **Passwordless sudo** for the EXL3 daemon commands (`sudo -n`), only if you
+  launch EXL3 recipes.
+
+## What is new in 0.6.37
+
+- **A card that drives the desktop is no longer the default launch card (F4).** The default for a single-card recipe is the first free B70 that does not drive the display; the desktop card is used only when it is the only free one. One choice in `hardware.default_launch_gpus` feeds the CLI default, the interactive picker, `/api/build` when no `gpus` are sent, and the app's preselected card — the two copies of the rule (in `cli.py` and `builders/common.py`) are now one. Found on a 2× B70 desktop: GPU 0 drove the desktop (5,213 MiB), `b70 launch inkling2-mini -e vllm -g 0` capped the budget at 0.81 but kept the 90,112-token context, and vLLM refused after 54 s (7.5 GiB KV needed, 4.07 GiB available); the same recipe on the free card loaded in 99 s.
+- **A launch on a display card says so before it starts.** When the desktop reserve leaves less VRAM than the recipe's own `gmu` budget, the plan warning, `b70` and the app name the desktop VRAM in use, say the recipe's context may not fit, and name the free card to use instead (`-g 1`). The step-down itself is unchanged, and an explicit `--ctx` is never lowered. Multi-card recipes are untouched.
+
 ## What is new in 0.6.36
 
 - **Every launch failure says what happened and what to do (#34).** Docker not installed, not running or refusing your user; a port already taken (with the program using it and a free port to use instead); a busy, missing or inaccessible GPU; an engine that stops while loading (the last useful log lines, and the cause only when the log or exit status states it: out of memory, killed, a rejected option, a missing file); a load that takes longer than usual. The CLI and the app show the same title, sentence and next steps.

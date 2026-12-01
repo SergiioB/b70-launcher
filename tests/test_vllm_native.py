@@ -205,7 +205,7 @@ class TestVllmNativeAndInklingRecipe(support_env.LauncherStateCase):
             # recipe ctx 106,496 > ctx_safe 90,112 -> stepped down
             self.assertIn("--max-model-len 90112", cmd)
             warn = next(w for w in b["warnings"] if "drives the desktop" in w)
-            self.assertIn("4000 MiB", warn)
+            self.assertIn("4,000 MiB", warn)
             self.assertIn("0.85", warn)
             self.assertIn("90,112", warn)
             # an explicit ctx is preserved, only the gmu cap + warning apply

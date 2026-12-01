@@ -46,13 +46,22 @@ def build_llamacpp(b):
         llama_bin = str(Path(llama_bin).expanduser())
     effective_binary = recipe.get("image", "")
     cname = ""
+    # a configured native binary that is gone must not quietly become a
+    # container launch: the plan says so, with the path and the setting to fix
+    llama_ok = bool(llama_bin) and Path(llama_bin).is_file() and os.access(llama_bin, os.X_OK)
+    if llama_bin and not cfg.get("use_docker") and not llama_ok:
+        why = common.native_path_warning(
+            llama_bin, recipe.get("image", ""),
+            label="recipe llama_bin" if recipe.get("llama_bin") else "settings llama_bin")
+        if why:
+            warns.append(why)
     # recipe env: engine tuning knobs only (GGML_SYCL_*). Local recipes.json only — the
     # remote overlay never ships "env" (catalog.REMOTE_RECIPE_FIELDS); user extra_env wins.
     recipe_env = recipe.get("env") or {}
     for k in recipe_env:
         if not re.fullmatch(r"GGML_SYCL_[A-Z0-9_]+", k):
             raise common.BuildError(f"recipe env {k} is not a GGML_SYCL_* engine setting")
-    if (llama_bin and Path(llama_bin).is_file()) and not cfg.get("use_docker"):
+    if llama_ok and not cfg.get("use_docker"):
         if not det:
             warns.append("native binary will use the assumed models_dir path — "
                          "point a model folder at the real file or pass --path.")
