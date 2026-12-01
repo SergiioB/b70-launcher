@@ -56,6 +56,10 @@ b70 usage                    # tokens per agent, today and all time
 b70 stop                     # stop the model
 ```
 
+## What is new in 0.6.34
+
+- **Caveling 2 Mini verified Inkling 2 drop-in recipe (#27):** adds `caveman-so/caveling-2-mini@682ec7d2` (concise-reasoning fine-tune; 168 BF16 attention tensors updated, NVFP4/MXFP8 experts and DSpark `mtp.safetensors` byte-identical to Inkling 2 Mini) to `recipes.json` and `HF_APPROVED_REPOS`, and generalizes `_is_inkling2_recipe()` so Inkling derivatives auto-arm `INK2_HYBRID_PREFIX_SDPA=1`, `INK2_ESIMD_DECODE_ATTN=1`, and single-slot ring prefix cache without leaking to non-Inkling recipes. Verified live on 1× B70 (`230 W`, display-sharing card, `mbt=1024`, FP8 KV, CUTLASS Xe2 + ESIMD + Hybrid SDPA + DSpark `k=7`): `92.7 / 86.0 / 67.2 / 71.2 tok/s` across `0 / 8K / 32K / 64K` at `effort=0.9` (`10/12` finished answers in 2,048 cap), `97.8 / 102.1 tok/s` at `effort=0.2` (`TTFA 16.5 / 23.2 s`), `8/8` quality/tool/32K+64K needle/Vision OCR PASS.
+
 ## What is new in 0.6.33
 
 - **Inkling 2 Mini exact-tail single-slot ring prefix cache (#26):** auto-arms `INK2_RING_PREFIX_CACHE=1` on Inkling 2 `vllm-native` launches when prefix caching is explicitly enabled (`--cache on`), `slots == 1`, and one `site-packages` dir carries both `vllm_inkling2_xpu/ring_prefix_worker.py` and the patched `vllm/v1/core/kv_cache_manager.py` hook (zero leakage to non-Inkling native recipes, clean `=0` opt-out, split-install & editable warnings, and default remains `--no-enable-prefix-caching`). Updated Cookbook `v1.22.0` perf notes (`5.35→0.05 s` @ 18K, `25.4→0.14 s` @ 75K, `49.6→0.21 s` @ 128K resends; `0.35–0.38 s` 5-turn `75K` warm TTFT).
@@ -415,8 +419,8 @@ curl -fsSL https://xecores.com/downloads/get.sh | sh
 
 Or inspect-first, manually:
 
-1. Verify the archive with the separately supplied SHA256 checksum: `sha256sum -c b70-launcher-0.6.33-linux-source.tar.gz.sha256`.
-2. Extract it: `tar -xzf b70-launcher-0.6.33-linux-source.tar.gz`.
+1. Verify the archive with the separately supplied SHA256 checksum: `sha256sum -c b70-launcher-0.6.34-linux-source.tar.gz.sha256`.
+2. Extract it: `tar -xzf b70-launcher-0.6.34-linux-source.tar.gz`.
 3. Inspect `launcher.py`, `cli.py`, `b70launcher/`, `webwindow.py`, `recipes.json`, `settings.json`, and `packaging/install.sh`; run `sh b70-launcher-0.6.29-linux-source/packaging/install.sh` if satisfied. Installer copies the inspectable source to `~/.local/share/b70-launcher`, adds `~/.local/bin/b70-launcher` and `~/.local/bin/b70`, and a desktop entry in `~/.local/share/applications` (XDG_DATA_HOME is honored for the app and entry). No root access or global system changes. Start from your application menu or run `~/.local/bin/b70-launcher`; headless use starts with `b70 list`.
 
 Python 3.9+ is required for the UI; `python3-gi` with a WebKitGTK typelib (`gir1.2-webkit2-4.1`, `gir1.2-webkit2-4.0`, or GTK4 `webkit-6.0`) enables the native app window; without it the UI opens in your default browser. To actually launch a GPU engine, install a compatible Linux Intel GPU driver, accessible DRM render nodes, Docker daemon/CLI with Intel GPU support and permission to use it, adequate disk/VRAM, and a valid model artifact. Docker access is effectively root-equivalent; do not grant it to untrusted users. Docker is required by the launch preflight even for the native `llama_bin` path — no Docker CLI and accessible local socket, no launch. The UI shows render-node identification, per-card VRAM/power and basic blockers before launch. A preflight success does **not** certify an engine, quantization, context size, power budget, or card topology. No engine starts at installation or first opening. The launcher never pulls engine images: a launch whose pinned image is missing stops with the exact `docker pull` command to run after you check free disk space (for Strata's locally built image, the `docker build` command instead). Containers see only the selected card(s). Some recipe images use mutable tags.
