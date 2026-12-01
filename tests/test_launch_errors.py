@@ -1467,6 +1467,8 @@ class FakeClient:
 
     def post(self, path, obj=None, timeout=None):
         self.posts.append((path, obj))
+        if path != "/api/launch":  # the dry-run /api/build before a launch must not take the launch's answer
+            return {}
         if self.refuse:
             error = cli.CliError(self.refuse["error"])
             error.body = self.refuse
