@@ -1692,6 +1692,7 @@ DL_TITLES = {
     "rate_limited": "Hugging Face is rate-limiting this connection", "server": "Hugging Face server error",
     "hold": "Downloads are switched off for this recipe", "unapproved": "Source is not on the reviewed list",
     "listing": "Hugging Face listing problem", "recipe": "Recipe problem",
+    "changed": "The source changed while you were looking",
     "disk_full": "The disk filled up", "no_permission": "Cannot write to the download folder",
     "integrity": "A file failed its integrity check",
 }
@@ -1831,7 +1832,7 @@ def cmd_download(g, a):
         if g.json and (a.dry_run or not plan.get("enough")):
             jprint(plan)
             return 0 if plan.get("enough") else 1
-        if plan.get("groups"):
+        if plan.get("groups") and not g.json:
             _source_card(model, engine, plan)
         if not plan.get("enough"):
             code = plan.get("error_code") or ("space" if plan.get("groups") else "listing")
@@ -1855,7 +1856,8 @@ def cmd_download(g, a):
             if answer.strip().lower() not in ("y", "yes", "s", "si", "sí"):
                 print(f"  {dim('Nothing downloaded.')}")
                 return 0
-        out = c.post("/api/download", {"model_id": model["id"], "engine": engine, "confirm": True}, timeout=60)
+        out = c.post("/api/download", {"model_id": model["id"], "engine": engine, "confirm": True,
+                                       "commits": [grp["commit"] for grp in plan["groups"]]}, timeout=60)
     except CliError as exc:
         die(str(exc))
     if out.get("error"):

@@ -555,6 +555,43 @@ class TestSourceAndIntegrity(DownloadCase):
     _real_hf_files = staticmethod(downloads.hf_files)
 
 
+class TestReviewFixes(DownloadCase):
+    """Cross-review findings (2026-12-01): each one a reachable dead end."""
+
+    def test_full_size_part_finishes_without_a_request(self):
+        data = _payload(40, 6000)
+        self.serve(m_gguf=data)
+        support_env.write_file(self.dest / "m.gguf.part", data)  # cancel landed after the last chunk
+        did = self.start()
+        final, _ = self.wait_until(did, self.terminal)
+        self.assertEqual((final["state"], final["verified_files"]), ("done", 1), final.get("error"))
+        self.assertEqual(self.server.requests, [])  # no bytes=<size>- request, so no 416
+        self.assertEqual((self.dest / "m.gguf").read_bytes(), data)
+
+    def test_retry_note_is_cleared_once_connected(self):
+        self.serve(m_gguf=_payload(41, 300_000))
+        self.server.fail["m.gguf"] = [503]
+        self.throttle(200_000, piece=4096)
+        did = self.start()
+        mid, _ = self.wait_until(did, lambda e: e.get("done", 0) > 50_000)
+        self.assertIsNone(mid.get("note"))
+        final, _ = self.wait_until(did, self.terminal)
+        self.assertEqual(final["state"], "done", final.get("error"))
+
+    def test_confirm_refuses_a_commit_the_user_did_not_see(self):
+        from b70launcher import http_api
+        self.serve(m_gguf=_payload(42, 100))
+        with mock.patch.object(catalog, "find_model", return_value=MODEL):
+            out, status = http_api._download({"model_id": MODEL["id"], "engine": "llamacpp", "confirm": True,
+                                               "commits": ["f" * 40]})
+            self.assertEqual((status, out["error_code"]), (409, "changed"))
+            self.assertFalse(downloads.DOWNLOADS)
+            out, status = http_api._download({"model_id": MODEL["id"], "engine": "llamacpp", "confirm": True,
+                                               "commits": [COMMIT]})
+        self.assertEqual(status, 200, out)
+        self.wait_until(out["id"], self.terminal)
+
+
 class TestFailures(DownloadCase):
     """Each failure ends with a code and one plain sentence; only network-shaped
     failures retry."""

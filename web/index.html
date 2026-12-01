@@ -1912,7 +1912,8 @@ $('dialog').addEventListener('cancel',e=>{e.preventDefault();
   closeDialog();});
 $('cancel-confirm').onclick=()=>{$('download-confirm').hidden=true;S.downloadPlan=null;};
 $('confirm-download').onclick=async()=>{if(!S.downloadPlan?.enough)return;$('confirm-download').disabled=true;
-  try{const result=await api('/api/download',{model_id:S.model,engine:S.engine,confirm:true});
+  try{const result=await api('/api/download',{model_id:S.model,engine:S.engine,confirm:true,
+      commits:(S.downloadPlan.groups||[]).map(g=>g.commit)});
     if(result.error)throw new Error(result.error);
     $('download-confirm').hidden=true;S.downloadPlan=null;await poll();toast('Download started. Speed and time left show above.');}
   catch(e){$('confirm-download').disabled=false;error('action-error',e.message);}};

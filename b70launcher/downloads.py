@@ -546,6 +546,22 @@ def verify_file(path, meta, entry, name):
     return True
 
 
+def _finalize(tmp, dest, hx, entry, counted):
+    """Rename a complete `.part` into place once its hash matches; a mismatch
+    deletes it (it can never become correct). Returns whether it was hashed."""
+    if hx and hx[0].hexdigest() != hx[1]:
+        tmp.unlink()
+        with LOCK:
+            entry["done"] = entry.get("done", 0) - counted
+        raise DownloadError("integrity", f"{dest.name} arrived but does not match the {hx[2]} Hugging Face "
+                            "lists for it, so the copy was deleted. This is usually a network or proxy fault; "
+                            "run the same command again. If it repeats, report it.")
+    if dest.exists():
+        raise FileExistsError(f"Refusing to overwrite existing artifact: {dest}")
+    tmp.rename(dest)
+    return bool(hx)
+
+
 def _download_file(url, dest, entry, meta=None):
     """Stream to dest with HTTP Range resume across network failures (HF/Xet 403s).
 
@@ -564,9 +580,24 @@ def _download_file(url, dest, entry, meta=None):
     resumed = counted  # of those, bytes that pre-dated this transfer
     token = hf_token()
     last = None
+    size = meta.get("size")
     for attempt in range(4):
         try:
             existing = tmp.stat().st_size if tmp.exists() else 0
+            # hash what is already on disk BEFORE connecting: a long hash on an
+            # open response lets the server drop the idle socket
+            hx = _hasher(meta)
+            if hx and existing:
+                with LOCK:
+                    entry["note"] = f"Checking the {fmt_bytes(existing)} of {dest.name} already on disk"
+                _feed(hx[0], tmp, existing, entry)
+                with LOCK:
+                    entry["note"] = None
+                    entry["_samples"] = deque([(time.monotonic(), entry.get("_xfer", 0))])  # hashing is not transfer time
+            if size is not None and existing == size:
+                # the whole file is already in the .part (cancel or crash after the
+                # last chunk): asking for bytes=<size>- would only earn a 416
+                return _finalize(tmp, dest, hx, entry, counted)
             headers = {"Range": f"bytes={existing}-"} if existing else {}
             try:
                 resp = _open(url, headers, timeout=60, token=token)
@@ -581,15 +612,9 @@ def _download_file(url, dest, entry, meta=None):
             with resp:
                 if existing and getattr(resp, "status", 200) != 206:
                     existing = 0  # server ignored Range -> restart this file
-                hx = _hasher(meta)
-                if hx and existing:
-                    with LOCK:
-                        entry["note"] = f"Checking the {fmt_bytes(existing)} of {dest.name} already on disk"
-                    _feed(hx[0], tmp, existing, entry)
-                    with LOCK:
-                        entry["note"] = None
-                        entry["_samples"] = deque([(time.monotonic(), entry.get("_xfer", 0))])  # hashing is not transfer time
+                    hx = _hasher(meta)
                 with LOCK:
+                    entry["note"] = None  # connected: drop any "retrying" note
                     entry["done"] = entry.get("done", 0) + existing - counted
                     counted = existing
                     if resumed and not existing:
@@ -612,19 +637,9 @@ def _download_file(url, dest, entry, meta=None):
                         counted += len(chunk)
                         with LOCK:
                             _advance(entry, len(chunk))
-            if meta.get("size") is not None and tmp.stat().st_size != meta["size"]:
-                raise http.client.IncompleteRead(b"", meta["size"] - tmp.stat().st_size)
-            if hx and hx[0].hexdigest() != hx[1]:
-                tmp.unlink()
-                with LOCK:
-                    entry["done"] = entry.get("done", 0) - counted
-                raise DownloadError("integrity", f"{dest.name} arrived but does not match the {hx[2]} Hugging Face "
-                                    "lists for it, so the copy was deleted. This is usually a network or proxy fault; "
-                                    "run the same command again. If it repeats, report it.")
-            if dest.exists():
-                raise FileExistsError(f"Refusing to overwrite existing artifact: {dest}")
-            tmp.rename(dest)
-            return bool(hx)
+            if size is not None and tmp.stat().st_size != size:
+                raise http.client.IncompleteRead(b"", size - tmp.stat().st_size)
+            return _finalize(tmp, dest, hx, entry, counted)
         except (InterruptedError, FileExistsError):
             raise
         except Exception as e:  # noqa: BLE001 — explain() classifies; only network-shaped failures retry
