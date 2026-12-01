@@ -20,7 +20,7 @@ def build_ovms(b):
         mount_dst = "/models"
         warns.append("model not detected on disk — preview uses default paths; a real launch needs the artifact (download it or add its folder to the model folders list).")
     cname = common.cname_for(model["id"], "ovms", b.port)
-    tokens = ["docker", "run", "--rm", "--name", cname] + common.labels_for(cfg, b.port)
+    tokens = common.run_head(cname) + common.labels_for(cfg, b.port)
     if not IS_WIN:
         dri = common.dri_args(b)
         gid = dri[dri.index("--group-add") + 1] if "--group-add" in dri else str(os.getgid())

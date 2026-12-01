@@ -383,7 +383,7 @@ piece named, when the checkout, engine binary, server venv, expert profile,
 pack, MTP draft layer (with MTP on), draft vocabulary or either shard is
 missing; a dry run renders with a warning instead.
 
-The command: `docker run --rm` with the selected cards' nodes only,
+The command: `docker run --pull=never --rm` with the selected cards' nodes only,
 `--cap-add SYS_PTRACE` on two cards (Level Zero IPC under Docker's default
 seccomp), `--ulimit memlock=-1`, `--oom-score-adj 1000`, `-p 127.0.0.1:<port>`,
 and read-only mounts at `/strata` (checkout), `/strata-data/pack`,

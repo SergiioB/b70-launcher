@@ -139,8 +139,9 @@ asked whenever it answers, so the app's confirm and the CLI's question appear
 before anything starts. Before its first launch that dockerd is not running, so
 the check cannot answer — the entry then ends with the same `image_not_pulled`
 body, and both clients ask the same question from it (the CLI relaunches with
-`pull: true`, the app relaunches with the `cfg` it had just sent plus
-`pull: true`). The
+`pull: true`, the app relaunches with the settings on screen plus `pull: true`,
+and it drops the question on every other outcome so a stale one can never
+relaunch an older recipe later). The
 message carries the measured numbers — `compressed_bytes` and `unpacked_bytes`
 (the second an estimate, about four times the compressed size) plus `free_bytes`,
 `after_bytes`, `floor_bytes` and `store` for the disk that would receive it —
@@ -167,9 +168,30 @@ match is tagged `b70-local/<repo-basename>:<digest hex prefix>`
 (`images.local_tag`; Docker cannot tag by digest), and from then on the launch
 that daemon runs uses that tag whenever the pinned reference itself is absent:
 `docker run repo:tag@sha256:…` against a store that only holds the copy would
-make Docker download the whole image again, on every launch. A main store that
-will not export the image (a pruned layer, a busy daemon) also ends in
-`image_copy_failed`, whose next steps offer `--pull` explicitly.
+make Docker download the whole image again, on every launch. The tag is never
+trusted by its name — anyone can `docker tag` anything into that namespace — so
+it is checked again before it is run: its `images.identity()` is compared with
+the pinned image in the main Docker store while that store still has it, and
+otherwise with the identity the launcher recorded when it made and proved the
+copy (`image-copies.json` in the launcher state folder). A tag that matches
+neither is not run: the launch asks for the image again. A copy is only
+possible for a reference that pins its digest (the tag is derived from it), so
+a tag-only image is refused with `image_copy_failed` and `pinned: false`
+before a byte is streamed, and the same happens when the main store cannot
+describe the image — a copy that cannot be proved is not worth streaming.
+A main store that will not export the image (a pruned layer, a busy daemon) also
+ends in `image_copy_failed`, carrying save's own error: a `load` that failed
+after a failed save only ever saw the short stream that followed, so its
+"unexpected EOF" is not reported as a network problem. A copy that fails never
+becomes a download: the next steps offer `--pull` explicitly.
+
+No `docker run` this launcher builds relies on Docker's default pull. Every
+container plan carries `--pull=never` (`common.run_head`, Docker >= 20.10), so
+the image a launch names is one it has already checked, copied and proved, and
+the launch's own question is the only way one arrives. An image that is missing
+at run time — a copy without a digest, a tag removed between the presence check
+and the run, any race — fails the run instead of pulling up to 32 GB, and a
+`b70-local/…` name can never resolve on Docker Hub.
 With `pull: true`, while the image is fetched the entry is `starting` with
 `phase` `pulling image` and `pull: {image, label, note, pct, layers_done,
 layers_total, detail, started, finished, free_gb, mode, source}` — `pct` is

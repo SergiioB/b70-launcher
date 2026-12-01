@@ -79,7 +79,7 @@ class TestStrataCommand(StrataCase):
         b = self.build()
         self.assertIsNone(b.get("error"), b.get("error"))
         t = b["tokens"]
-        self.assertEqual(t[:3], ["docker", "run", "--rm"])
+        self.assertEqual(t[:4], ["docker", "run", "--pull=never", "--rm"])
         self.assertEqual(b["cname"], "b70-qwen38-flashnext-strata-strata-18199")
         self.assertIn("b70.launcher.rid=qwen38-flashnext-strata-strata-18199", t)
         self.assertIn("127.0.0.1:18199:18199", t)

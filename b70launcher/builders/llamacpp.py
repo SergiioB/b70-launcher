@@ -101,7 +101,7 @@ def build_llamacpp(b):
     else:
         host = "0.0.0.0"  # inside the container; only 127.0.0.1 is published
         cname = common.cname_for(model["id"], "sycl", b.port)
-        tokens = ["docker", "run", "--rm", "--name", cname] + common.labels_for(cfg, b.port)
+        tokens = common.run_head(cname) + common.labels_for(cfg, b.port)
         if not IS_WIN:
             tokens += common.dri_args(b)
         tokens += ["--ipc=host", "-v", f"{Path(str(mount_src)).expanduser()}:{mount_dst}:ro",

@@ -238,11 +238,18 @@ A copy is proved before anything runs under it: Docker's `save | load` keeps
 neither the digest nor the image id (the main store reports the registry's
 manifest digest, the copy its config digest), so the launcher compares the diff
 ID of every layer and the image config on both daemons, tags the copy
-`b70-local/<image-name>:<digest prefix>` and runs that tag from then on. A copy
-that does not match is removed and the launch stops with `The engine image
-could not be copied`; a main store that will not export the image stops the
-same way. Neither ever becomes a download: the next step offers `--pull` and
-says it is one.
+`b70-local/<image-name>:<digest prefix>` and runs that tag from then on. The tag
+is a name, not a proof, so it is checked again on every launch: its layers and
+config against the pinned image in the main store while that store still has
+it, otherwise against the identity the launcher recorded when it made and
+proved the copy. Only a reference that pins its digest can be copied and a
+main store that will not export the image stops there: both end with `The
+engine image could not be copied`, the second with save's own error (a `load`
+that failed after it is not a network problem). A copy that does not match is
+removed and the launch stops the same way. None of these ever becomes a
+download: the next step offers `--pull` and says it is one, and every `docker
+run` the launcher builds carries `--pull=never` (Docker 20.10+), so a missing
+image fails the run instead of being fetched.
 
 A recorded load time starts when the engine process or container starts, not
 when the launch was accepted, so an image download is never counted as load

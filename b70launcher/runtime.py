@@ -20,6 +20,9 @@ from .locks import LOCK, STATE_LOCK
 
 LaunchFailure = launch_errors.LaunchFailure
 PULL_UPDATE_S = 0.25  # min seconds between progress updates of an image pull
+# `docker save`'s only error when `load` went away first: the pipe it writes to is
+# gone. Any other stderr is save's own failure (see `_copy_image`).
+BROKEN_PIPE_RE = re.compile(r"broken pipe|write error|epipe", re.I)
 
 RUNNING = {}
 TRANSIENT_PROCS = []
@@ -43,6 +46,10 @@ SHUTDOWN = {"started": False}
 # Last LOAD_HISTORY_KEEP successful load times (seconds) per "<model_id>:<engine>",
 # so a new load of the same recipe can show an expected time.
 LOAD_HISTORY_PATH = paths.DATA / "load-history.json"
+# Where a copy this launcher made and proved is recorded, per local tag: a tag
+# alone is a name, this is what says which image it was proved to be (see
+# `_trusted_copy`).
+IMAGE_COPY_PATH = paths.DATA / "image-copies.json"
 LOAD_HISTORY_KEEP = 5
 _LOAD_HISTORY = None  # lazily read cache of LOAD_HISTORY_PATH
 
@@ -575,8 +582,25 @@ def _copy_image(entry, image, src_sock, free_gb=None):
     download would be a different yes: it is offered in the message, never
     taken."""
     sock = entry["docker_sock"]
-    source = images.identity(image, src_sock)      # what the bytes are, from the store that has them
+    # what the bytes are, from the store that has them — and read *before* a byte
+    # is streamed: a copy is proved against this, so an unreadable source means
+    # the stream could not be proved and 32 GB of it would be wasted
+    source = images.identity(image, src_sock)
     local_tag = images.local_tag(image)
+    if not local_tag:
+        # a copy keeps no digest, so the tag derived from the pinned digest is
+        # the only name it can be run under and the only thing a later launch
+        # can check. Without a pinned digest the bytes would be copied and then
+        # be absent from the store the run names (that is the download this
+        # whole path exists to prevent), so it is refused before it starts.
+        raise launch_errors.image_copy_unpinned(image, sock=sock,
+                                               model_id=entry.get("model_id") or "",
+                                               engine=entry.get("engine") or "")
+    if not source:
+        raise launch_errors.image_copy_failed(
+            image, sock=sock,
+            detail=f"`docker image inspect {image}` in your main Docker store did not answer",
+            model_id=entry.get("model_id") or "", engine=entry.get("engine") or "")
     size = (source or {}).get("size")
     with LOCK:
         if entry["status"] != "starting":
@@ -641,6 +665,14 @@ def _copy_image(entry, image, src_sock, free_gb=None):
                 load.stdin.close()
             except (BrokenPipeError, OSError):
                 broken = True
+            if broken:
+                # nothing reads save's stream any more: with more than a pipe's
+                # worth left it would block on the write forever. load's own
+                # words say why it stopped; save has nothing left to add
+                try:
+                    os.killpg(save.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass  # a stop reaped it already
             src_rc = save.wait()
             rc = load.wait()
             for reader in readers:
@@ -669,6 +701,14 @@ def _copy_image(entry, image, src_sock, free_gb=None):
         stopped = entry["status"] != "starting"
     if stopped:
         return False
+    # save's own words say whether the main store could not export the image; load
+    # only ever saw the short stream that followed, so its "unexpected EOF" is not
+    # a network problem and must not be reported as one
+    save_text = "\n".join(save_err)
+    if src_rc and not broken and save_text.strip() and not BROKEN_PIPE_RE.search(save_text):
+        raise launch_errors.image_copy_failed(
+            image, sock=sock, detail=_last_line(save_err),
+            model_id=entry.get("model_id") or "", engine=entry.get("engine") or "")
     if rc or broken:
         # load's own words, not save's: a full disk makes load exit first and
         # save only reports the broken pipe it caused
@@ -696,19 +736,20 @@ def _copy_image(entry, image, src_sock, free_gb=None):
                     f"image has {len((source or {}).get('layers') or [])}"
                     if got and source else "the copy could not be read back"),
             model_id=entry.get("model_id") or "", engine=entry.get("engine") or "")
-    if local_tag and not images.tag(loaded, local_tag, sock):
+    if not images.tag(loaded, local_tag, sock):
         images.remove(loaded, sock)
         raise launch_errors.image_copy_failed(
             image, sock=sock, unverified=True,
             detail=f"the copy could not be tagged {local_tag}",
             model_id=entry.get("model_id") or "", engine=entry.get("engine") or "")
-    entry["_image_local"] = local_tag or ""
+    # what makes the tag a copy of *this* image for every later launch that finds
+    # the main store without it (see `_trusted_copy`)
+    record_image_copy(local_tag, got["key"], image, sock)
+    entry["_image_local"] = local_tag
     with open(entry["log"], "ab") as log:
         log.write((f"The copy is the same image as {launch_errors.short_image(image)}: "
                    f"{len(got['layers'])} layers with the same diff IDs and the same config"
-                   + (f"; tagged {local_tag} on this daemon (a copy keeps no digest)."
-                      if local_tag else ".")
-                   + "\n").encode())
+                   f"; tagged {local_tag} on this daemon (a copy keeps no digest).\n").encode())
     return True
 
 
@@ -759,7 +800,8 @@ def _text(value):
 
 
 def _local_copy(built, sock):
-    """The launcher-local tag a verified copy left on this daemon, or None.
+    """The launcher-local tag of a copy that is still provably the pinned image
+    on this daemon, or None (see :func:`_trusted_copy`).
 
     A copy keeps no digest, so the digest-pinned reference is absent from the
     store that holds it; the tag derived from the digest is what names those
@@ -768,10 +810,73 @@ def _local_copy(built, sock):
         return None
     if not sock:                    # a copy only ever lands on a second daemon
         return None
-    tag = images.local_tag(built.get("effective_binary") or "")
-    if not tag:
+    return _trusted_copy(built, sock)
+
+
+def _image_copies():
+    """The copies this launcher made and proved: tag -> {key, image, socket, at}."""
+    try:
+        raw = json.loads(IMAGE_COPY_PATH.read_text())
+    except (OSError, ValueError):
+        return {}
+    rows = {}
+    if isinstance(raw, dict):
+        for tag, row in raw.items():
+            if isinstance(row, dict) and isinstance(row.get("key"), str):
+                rows[str(tag)] = row
+    return rows
+
+
+def record_image_copy(tag, identity_key, image, sock=""):
+    """Remember that this launcher made ``tag`` from ``image`` and proved it.
+
+    The proof cannot be repeated on demand: once the main Docker store no longer
+    holds the pinned image (removed, pruned, rebuilt), the copy's own content is
+    the only thing left, and this record is what says which content that tag was
+    proved to be. Nothing here trusts the record alone — the tag's content must
+    still hash to it (see :func:`_trusted_copy`)."""
+    if not tag or not identity_key:
+        return
+    with STATE_LOCK:
+        rows = _image_copies()
+        rows[tag] = {"key": identity_key, "image": str(image), "socket": sock,
+                     "at": round(time.time(), 3)}
+        try:
+            paths.atomic_write(IMAGE_COPY_PATH, json.dumps(rows, indent=1, sort_keys=True))
+        except OSError as exc:      # never lose a proven copy over its record
+            print(f"image copy record not saved: {exc}")
+
+
+def _trusted_copy(built, sock):
+    """The local tag on ``sock`` that holds the pinned image's bytes, or None.
+
+    `docker save | docker load` keeps no digest, so a copy is named by a tag
+    derived from the digest — and a name proves nothing: `docker tag anything
+    b70-local/<repo>:<digest prefix>` creates one, and a launch that trusted the
+    name would run layers nobody checked. So the tag's content (the diff ID of
+    every layer and the image config, see ``images.identity``) is compared with:
+
+    * the pinned image in the main Docker store, when that store still has it —
+      the bytes on this computer, which is the strongest comparison there is;
+    * the identity this launcher recorded when it made the copy, when the main
+      store no longer has the pinned image.
+
+    A tag that matches neither is not run: the launch asks for the image again
+    instead of running bytes that were never proved."""
+    image = built.get("effective_binary") or ""
+    tag = images.local_tag(image)
+    if not tag or not images.has_image(tag, sock):
         return None
-    return tag if images.has_image(tag, sock) else None
+    got = images.identity(tag, sock)
+    if not got:
+        return None
+    source = images.identity(image)          # the main Docker store, when it has it
+    if source:
+        return tag if got["key"] == source["key"] else None
+    row = _image_copies().get(tag) or {}
+    if row.get("image") == image and row.get("key") == got["key"]:
+        return tag
+    return None
 
 
 def image_present(built, sock=None):
@@ -829,6 +934,19 @@ def _localize_image(entry, built):
     return tag
 
 
+def _require_pinned(image, sock, copy_from, model_id="", engine="", path=None):
+    """A copy is only possible for an image that pins its digest.
+
+    `docker save | docker load` keeps no digest, so the copy is named by a tag
+    derived from the pinned digest (``images.local_tag``); without one there is
+    no name to give it and no digest to prove it against. Refused *before* the
+    question, so nobody is asked to agree to a copy that cannot be made."""
+    if copy_from is None or images.local_tag(image):
+        return
+    raise launch_errors.image_copy_unpinned(image, sock=sock, model_id=model_id,
+                                           engine=engine, path=path)
+
+
 def image_gate(built, model_id="", engine="", path=None):
     """The consent question for an image that is not on this computer, with
     the numbers a yes commits to — the same body the launch itself raises.
@@ -840,6 +958,7 @@ def image_gate(built, model_id="", engine="", path=None):
     sock = built.get("docker_sock") or ""
     copy = images.copy_source(image, sock)
     copy_from = copy["socket"] if copy else None
+    _require_pinned(image, sock, copy_from, model_id, engine, path)
     facts = image_facts(image, sock, copy_from, local_size=(copy or {}).get("size_bytes"))
     label = (f"the isolated daemon's own image store ({facts.get('store')})"
              if copy_from is not None and (facts or {}).get("store") else "")
@@ -870,6 +989,7 @@ def _ensure_image(entry, built):
     model_id, engine = entry.get("model_id") or "", entry.get("engine") or ""
     copy = images.copy_source(image, sock)
     copy_from = copy["socket"] if copy else None
+    _require_pinned(image, sock, copy_from, model_id, engine, cfg.get("custom_path"))
     facts = image_facts(image, sock, copy_from, local_size=(copy or {}).get("size_bytes"))
     if not cfg.get("pull"):
         raise image_gate(built, model_id, engine, path=cfg.get("custom_path"))
