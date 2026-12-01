@@ -24,7 +24,9 @@ Stdlib only, Python 3.9+, no GUI dependencies. Installed as
   unreachable · `130` Ctrl+C. `--json` emits machine-readable output for
   every command; errors come back as `{"ok": false, "error", "code"}`.
   `NO_COLOR` is honored; colors auto-disable off a TTY. `b70 list --json` keeps
-  every key it had and adds `status`: `{model_id: {engine: {state, label}}}`. On a narrow terminal
+  every key it had and adds `status`: `{model_id: {engine: {state, label}}}`. A failed
+  launch adds the daemon's `error_code`, `error_title`, `error_next` and
+  `log_tail` to its `--json` object. On a narrow terminal
   tables drop their least useful columns (names, kind, load time) instead of
   wrapping, and long notes wrap to the terminal width.
 
@@ -51,7 +53,7 @@ Stdlib only, Python 3.9+, no GUI dependencies. Installed as
 | `b70 usage` | tokens each agent used: today, all time, per model, and decode speed, time to first token and energy per model |
 | `b70 storage` | disk use by models, partial downloads and engine images, with the recipes that use each (`--kind models|images|partials`, `--sort size|name|last|kind`, a positional query filters by name/path/model) |
 | `b70 rm <id|name>…` | remove storage items (`--suggested`, `--dry-run`, `-y`); models go to the desktop trash by default (`--trash`, the default) or are deleted for real with `--permanent`; refuses anything a running server or container uses |
-| `b70 doctor` | render nodes, B70 identification, blockers, scan roots |
+| `b70 doctor` | render nodes, B70 identification, every blocker with its fix, scan roots |
 | `b70 scan` | detected artifacts + per-recipe matches (`--roots a,b` to set roots) |
 | `b70 recipes-update [model]` | apply the published recipe catalog overlay (`-e` limits it to one engine, `--check` only lists what is newer) |
 | `b70 version` | CLI / daemon / catalog versions |
@@ -173,6 +175,8 @@ b70 launch /mnt/models/foo-dir -e openvino # custom OpenVINO IR dir
 b70 launch qwen38-27b --dry-run            # resolved cmd/env/warnings, nothing started
 b70 launch qwen36-35b --no-wait            # fire-and-forget; poll with b70 status
 b70 launch nemotron-35 --timeout 1800      # bigger engines need longer than 900s
+b70 launch qwen36-35b -e vllm --attach     # keep waiting for a launch that is still loading
+b70 launch qwen36-35b -e vllm --pull       # download the pinned engine image first if it is missing
 ```
 
 Flags → API fields (`docs/api.md`): `--ctx`→`ctx` · `--port`→`port` ·
@@ -200,8 +204,46 @@ different or narrow PCIe links (see `pcie_links` in `docs/api.md`).
 
 A launch waits until the daemon reports the engine's `/v1/models` answering
 (the same readiness probe the UI uses), showing the current load phase from
-the engine log. `--timeout` bounds it; `--no-wait` skips it. Ctrl+C never
+the engine log — or, on a first launch, `pulling image <image> · <progress>`
+while the recipe's engine image is downloaded (once per image; `b70 stop`
+cancels it). `--timeout` bounds the wait; `--no-wait` skips it. Ctrl+C never
 kills the engine — it detaches and prints the follow-up commands.
+
+### When a launch fails
+
+A launch that cannot start, or whose engine stops before it is ready, ends in
+one block: a title, one plain sentence, then each next step after `→`:
+
+```
+✗ Docker does not allow this user
+  Docker is running, but alice is not allowed to use it. /var/run/docker.sock belongs
+  to the group `docker`, and alice is not in that group.
+  → Add your user to the group: `sudo usermod -aG docker $USER`
+  → Log out and back in. A new terminal is not enough. `newgrp docker` opens one shell
+    with the group right away.
+  → Check with `docker info`, then `b70 doctor`.
+```
+
+The words are the daemon's (`b70launcher/launch_errors.py`), the same ones the
+app shows. They name the fix for each case: the group and the new login when
+Docker is installed but refuses the user (`docker_missing` and
+`docker_daemon_down` say install / start it); the next free port when the port
+is taken, and which process or launcher server holds it; the workload on a busy
+card and a free card to use instead; the download command when the model is not
+on the computer. When several things are wrong every one is printed. An engine
+that stops while loading adds its last log lines and `b70 logs <id>`; the
+cause is named only when the exit status or an exact log line shows it
+(`oom`, `bad_flag`, `file_missing`, `engine_killed`, …), otherwise the block
+says the launcher cannot tell why. `--json` carries the same fields
+(`error_code`, `error_title`, `error_next`, `log_tail`).
+
+When `--timeout` runs out (`load_timeout`), the block says how long the engine
+has been loading, how long the recipe usually takes on this computer (when a
+load has been measured), and what to do: keep waiting with `--attach`, follow
+`b70 logs <id> -f`, or `b70 stop <id>`. `b70 launch … --attach` waits for a
+launch of the same recipe that is already loading instead of returning at
+once. `b70 status` shows `pulling image`, the load phase, or why an engine
+stopped in its STATUS column.
 
 ## Selecting things
 
@@ -248,8 +290,9 @@ local agents an OpenAI client.
 - Auto-start finds `launcher.py` next to `cli.py` (installed layout), under
   `~/.local/share/b70-launcher/`, via `B70_LAUNCHER`, or `b70-launcher` on
   PATH.
-- Launching a rid that's already up short-circuits with its endpoint — it
-  never spawns a second engine.
+- Launching a rid that's already up short-circuits with its endpoint, and one
+  that is still loading with a note — it never spawns a second engine. Add
+  `--attach` to wait for the one that is loading.
 - Downloads resume via `.part` files; Ctrl+C on `b70 download` detaches —
   the daemon keeps fetching, and the same command re-attaches. Each failure
   prints a title, one plain sentence and the command to try again. A repository whose file sizes cannot be read is

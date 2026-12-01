@@ -380,7 +380,8 @@ the server with `--host 0.0.0.0 --port <port>`. The config carries `exe`,
 `--expert-parallel-device 1` on two cards, `--expert-profile`,
 `--max-context <ctx>` (per slot), `--kv`, the MTP flags, then `fixed_flags`,
 the cache-off overrides and the caller's `extra` flags. The build result's
-`image_hint` replaces the `docker pull` advice when the image is missing.
+`image_hint` is what a launch shows, as an `image_missing` refusal, when the
+image is not on the computer: a locally built image is never pulled.
 
 ### `kind: strata-hy4` (engine `strata`)
 

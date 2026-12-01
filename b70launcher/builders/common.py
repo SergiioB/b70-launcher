@@ -4,7 +4,7 @@ import re
 import shlex
 from pathlib import Path
 
-from .. import catalog, hardware, scan
+from .. import catalog, hardware, launch_errors, scan
 from ..paths import IS_WIN
 
 # env var names a user-supplied extra_env must not set — they can redirect code
@@ -351,7 +351,7 @@ class Bld:
         self.preflight = preflight
         devices = preflight["devices"]
         if devices and any(g >= len(devices) for g in self.gpus):
-            raise BuildError(f"GPU {max(self.gpus)} is not present; this computer has {len(devices)} GPU(s).")
+            raise launch_errors.gpu_missing(max(self.gpus), len(devices))
         selected = [devices[g] for g in self.gpus if g < len(devices)]
         links = [d.get("pcie") or {} for d in selected]
         if len(selected) > 1 and all(p.get("gen") for p in links):

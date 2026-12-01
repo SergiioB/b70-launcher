@@ -144,9 +144,14 @@ class TestServer(unittest.TestCase):
         self.assertIn("settings", body)
         self.assertIn("preflight", body)
         self.assertIn("blockers", body["preflight"])
-        # PATH was masked — docker cannot be found inside the child
-        self.assertTrue(any("Docker CLI missing" in b
-                            for b in body["preflight"]["blockers"]))
+        # PATH was masked — docker cannot be found inside the child: the blocker
+        # names the cause with a code and a fix (launch_errors)
+        self.assertTrue(any("docker" in b.lower() for b in body["preflight"]["blockers"]))
+        info = body["preflight"]["blocker_info"]["all"]
+        missing = next(f for f in info if f["error_code"] == "docker_missing")
+        self.assertEqual(missing["error_title"], "Docker is not installed")
+        self.assertIn(missing["error"], body["preflight"]["blockers"])
+        self.assertTrue(missing["error_next"])
         self.assertIn("scan", body)
         self.assertIn("recipe_notices", body)
         self.assertIsInstance(body["running"], list)
