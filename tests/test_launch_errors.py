@@ -1171,3 +1171,39 @@ class TestCliRendersFailures(LauncherStateCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestReviewFindings(unittest.TestCase):
+    """Adversarial review of PR #34 (all reproduced before the fix)."""
+
+    def test_engine_log_lines_are_never_read_as_an_image_download(self):
+        for line in ("RuntimeError: [Errno 111] Connection refused while contacting 10.0.0.5:6379",
+                     "OSError: [Errno 28] No space left on device",
+                     "httpx.ConnectError: dial tcp 10.0.0.9:443: i/o timeout"):
+            with self.subTest(line=line):
+                log = "Status: Downloaded newer image for ghcr.io/x/y@sha256:abc\nloading weights\n" + line + "\n"
+                failure = le.classify_exit(1, log, model_id="qwen36-35b", engine="openvino", image=IMAGE)
+                self.assertNotIn(failure.code, ("network", "disk_full", "image_rate_limited",
+                                                "image_not_found", "image_auth"))
+                self.assertNotIn("download", failure.message.lower())
+
+    def test_the_docker_client_line_still_names_docker(self):
+        log = ("docker: Cannot connect to the Docker daemon at unix:///var/run/docker.sock. "
+               "Is the docker daemon running?\n")
+        self.assertEqual(le.classify_exit(125, log, image=IMAGE).code, "docker_daemon_down")
+
+    def test_commands_for_a_custom_file_use_its_quoted_path(self):
+        path = "/home/al/my models/tiny.gguf"
+        self.assertEqual(le.launch_cmd("__custom__", "llamacpp", "--port", 8001, path=path),
+                         "`b70 launch '/home/al/my models/tiny.gguf' -e llamacpp --port 8001`")
+        step = le.image_not_pulled(IMAGE, "__custom__", "llamacpp", path=path).next_step[0]
+        self.assertIn("b70 launch '/home/al/my models/tiny.gguf' -e llamacpp --pull", step)
+        self.assertNotIn("__custom__", step)
+        entry = {"id": "x", "model_id": "__custom__", "engine": "llamacpp", "cfg": {"custom_path": path},
+                 "launch_ts": time.time() - 30}
+        steps = le.load_timeout(entry, waited=30).next_step
+        self.assertTrue(any("--attach" in s and "'/home/al/my models/tiny.gguf'" in s for s in steps), steps)
+
+    def test_no_docker_cli_is_one_problem_not_two_that_disagree(self):
+        found = le.docker_problems(env={}, which=lambda name: None, sock="/run/no-docker-here.sock")
+        self.assertEqual([f.code for f in found], ["docker_missing"])

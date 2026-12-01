@@ -17,6 +17,7 @@ function is testable without Docker, a GPU or a network.
 """
 import os
 import re
+import shlex
 import shutil
 import time
 
@@ -188,10 +189,10 @@ def launch_cmd(model_id, engine, *flags, path=None):
         return ""
     words += ["-e", engine] if engine else []
     words += [str(f) for f in flags]
-    return "`" + " ".join(words) + "`"
+    return "`" + " ".join(shlex.quote(w) for w in words) + "`"
 
 
-def image_not_pulled(image, model_id, engine):
+def image_not_pulled(image, model_id, engine, path=None):
     """A launch that needs a multi-GB engine image first. Never a silent pull:
     the user says yes (`--pull`, the app's button, or the CLI's question)."""
     first = image.split("/", 1)[0]
@@ -200,7 +201,8 @@ def image_not_pulled(image, model_id, engine):
         "image_not_pulled",
         f"{short_image(image)} is not on this computer. Launching needs it first: a one-time download "
         f"of several GB from {registry}, the exact pinned version. Nothing was downloaded.",
-        [f"Download it and launch: `b70 launch {model_id} -e {engine} --pull`",
+        [f"Download it and launch: {launch_cmd(model_id, engine, '--pull', path=path)}"
+         if launch_cmd(model_id, engine, path=path) else "Launch again with `--pull`.",
          "In the app: press Download image and launch."],
         image=image)
 
@@ -327,9 +329,9 @@ def docker_problems(env=None, which=None, sock=None, access=None):
     env = os.environ if env is None else env
     which = shutil.which if which is None else which
     access = os.access if access is None else access
-    out = []
     if which("docker") is None:
-        out.append(docker_missing())
+        return [docker_missing()]  # nothing else can be true or fixed first
+    out = []
     for var in ("DOCKER_HOST", "DOCKER_CONTEXT"):
         if env.get(var):
             out.append(docker_remote(var, env[var]))
@@ -351,9 +353,11 @@ _NETWORK_RE = re.compile(
 _SOCK_RE = re.compile(r"unix://([/\w\-@]*(?:[.\-][/\w\-@]+)*)")
 
 
-def classify_docker(text, image=None):
+def classify_docker(text, image=None, pulling=True):
     """A ``LaunchFailure`` for a Docker client error output, or None when the
-    text is none of the shapes known here."""
+    text is none of the shapes known here. ``pulling=False`` keeps only the
+    access causes (no permission, daemon down): the download causes (disk,
+    network, registry) are only true of `docker pull` output."""
     text = text or ""
     low = text.lower()
     found = _SOCK_RE.search(text)
@@ -366,6 +370,8 @@ def classify_docker(text, image=None):
         return docker_permission(sock)
     if "cannot connect to the docker daemon" in low or "is the docker daemon running" in low:
         return docker_daemon_down(sock)
+    if not pulling:
+        return None
     if "no space left on device" in low or "not enough disk space" in low:
         return LaunchFailure(
             "disk_full", f"The disk filled up while downloading the engine image {short_image(image)}.",
@@ -752,7 +758,11 @@ def classify_exit(exitcode, log_text, *, native=False, model_id="", engine="", c
         return failure
 
     if not native:
-        docker = classify_docker(text, image=image)
+        # only the Docker client's own lines: the engine's log may say "connection
+        # refused" or "no space left on device" for reasons of its own
+        client = "\n".join(line for line in text.splitlines()
+                           if line.lower().startswith("docker:") or "docker daemon" in line.lower())
+        docker = classify_docker(client, image=image, pulling=False)
         if docker is not None:
             docker.details.update(exitcode=exitcode, log_tail=log_tail(text, cause), cause=cause or None)
             return docker
@@ -925,7 +935,8 @@ def load_timeout(entry, waited=None, now=None):
             doing += f" ({pull['detail']})"
     else:
         doing = "loading the model"
-    attach = launch_cmd(entry.get("model_id"), entry.get("engine"), "--attach")
+    attach = launch_cmd(entry.get("model_id"), entry.get("engine"), "--attach",
+                        path=(entry.get("cfg") or {}).get("custom_path"))
     keep = (f"Keep waiting: {attach} (add `--timeout 1800` to wait longer)."
             if attach and rid else "")
     follow = f"Follow its log: `b70 logs {rid} -f`; `b70 status` shows the phase." if rid else ""

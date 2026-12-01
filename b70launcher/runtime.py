@@ -512,7 +512,8 @@ def _ensure_image(entry, built):
             f"Engine image is not on this machine: {image}. {built['image_hint']}",
             [built["image_hint"]], image=image)
     if not (entry.get("cfg") or {}).get("pull"):
-        raise launch_errors.image_not_pulled(image, entry.get("model_id") or "", entry.get("engine") or "")
+        raise launch_errors.image_not_pulled(image, entry.get("model_id") or "", entry.get("engine") or "",
+                                             path=(entry.get("cfg") or {}).get("custom_path"))
     _pull_image(entry, image)
 
 

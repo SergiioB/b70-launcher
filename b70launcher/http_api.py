@@ -186,7 +186,8 @@ def _launch(cfg):
             return launch_errors.error_body(exc, id=built['rid']), 409
         if not present:
             return launch_errors.error_body(launch_errors.image_not_pulled(
-                built['effective_binary'], cfg.get('model_id') or cfg.get('model') or '', built['engine']),
+                built['effective_binary'], cfg.get('model_id') or cfg.get('model') or '', built['engine'],
+                path=cfg.get('custom_path')),
                 id=built['rid']), 409
     try:
         rid = runtime.launch(cfg, built)
