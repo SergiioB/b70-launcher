@@ -1,4 +1,7 @@
-"""vLLM builders: generic, tp2, arext (AutoRound), mtp, dflash."""
+"""vLLM builders: generic, tp2, arext (AutoRound), mtp, dflash.
+
+Every container kind adds `--reasoning-parser` from the recipe's
+`reasoning_parser`; `vllm-native` takes it through `fixed_flags`."""
 import json
 import re
 import shlex
@@ -25,6 +28,17 @@ def _need_patches(wanted, patches_dir, label):
     if missing:
         raise common.BuildError(f"bundled {label} patch scripts are missing from this install: "
                                 + ", ".join(missing))
+
+
+def _reasoning_flags(recipe, *given):
+    """`--reasoning-parser <name>` from the recipe's `reasoning_parser`, so the
+    engine splits the thinking out of `message.content`. Skipped when a flag
+    list in `given` (fixed_flags, caller extras) already carries one."""
+    name = recipe.get("reasoning_parser")
+    if not name or any(str(f).split("=", 1)[0] == "--reasoning-parser"
+                       for flags in given for f in flags):
+        return []
+    return ["--reasoning-parser", name]
 
 
 def _cache_flag(b):
@@ -141,6 +155,7 @@ def build_tp2(b):
     if use_mtp:
         serve += ["--speculative-config",
                   json.dumps({"method": "mtp", "num_speculative_tokens": recipe.get("spec_tokens", 8)})]
+    serve += _reasoning_flags(recipe, recipe.get("fixed_flags", []), b.extra)
     serve += recipe.get("fixed_flags", []) + b.extra
     if entry:
         tokens += ["--entrypoint", "bash", recipe["image"], f"/patches/{entry}", "serve"] + serve
@@ -197,6 +212,7 @@ def build_mtp(b):
     if use_mtp:
         serve += ["--speculative-config",
                   json.dumps({"method": "mtp", "num_speculative_tokens": recipe.get("spec_tokens", 4)})]
+    serve += _reasoning_flags(recipe, recipe.get("fixed_flags", []), b.extra)
     serve += recipe.get("fixed_flags", []) + b.extra  # fixed_flags honoured (audit M3)
     script = "set -e; python /patch_mtp.py; python /patch_boundary.py; exec " + \
         " ".join(shlex.quote(a) for a in serve)
@@ -272,6 +288,7 @@ def build_dflash(b):
             {"method": scfg.get("method", "dflash"),
              "model": scfg["model"],
              "num_speculative_tokens": scfg.get("num_speculative_tokens", 7)})]
+    serve += _reasoning_flags(recipe, recipe.get("fixed_flags", []), b.extra)
     serve += recipe.get("fixed_flags", []) + b.extra
     script = "set -e; " + "; ".join(steps) + ("; " if steps else "") + \
         "exec " + " ".join(shlex.quote(a) for a in serve)
@@ -320,6 +337,7 @@ def build_generic(b):
             spec["model"] = scfg["model"]
         serve_args += ["--speculative-config", json.dumps(spec)]
     serve_args += ["--kv-cache-dtype", kv]
+    serve_args += _reasoning_flags(recipe, recipe.get("fixed_flags", []), b.extra)
     serve_args += recipe.get("fixed_flags", [])
     if len(b.gpus) > 1:
         serve_args += ["--tensor-parallel-size", str(len(b.gpus))]

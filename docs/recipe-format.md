@@ -194,6 +194,18 @@ Common: `model_path`, `dtype`, `kv` (`"fp8"` adds `--kv-cache-dtype fp8`),
 sends `mtp:false` to disable), `speculative` (string draft model id, or a dict
 for `vllm-dflash`), `gpus`/`tp` (dual-card intent — see Caveats).
 
+`reasoning_parser` (every container kind below; `vllm-native` takes it
+through `fixed_flags`): adds `--reasoning-parser <name>` so the engine moves the
+model's thinking out of `message.content` into `message.reasoning`. Without it
+vLLM returns the thinking inside the answer (`... </think> answer`) and every
+agent reads it as the reply. The name must be registered in the pinned image
+(`qwen3` for Qwen3.x, `nemotron_v3` for Nemotron 3.x in
+`vllm/vllm-openai-xpu:v0.31.0`). A `--reasoning-parser` already in
+`fixed_flags` or the caller's extra flags wins and nothing is added twice. The
+smoke test (`b70 test`, `/api/test_prompt`) fails with "The engine returns its
+reasoning inside the answer" when `<think>` or `</think>` shows up in the raw
+answer. Changing it changes launch flags, so bump `recipe_ver`.
+
 - `vllm` (generic): plain `docker run` + `vllm serve` flags; mounts the HF
   cache, `ONEAPI_DEVICE_SELECTOR=level_zero:<sel>`; `--tensor-parallel-size`
   added when `gpus` has two entries.

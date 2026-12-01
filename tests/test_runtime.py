@@ -143,10 +143,29 @@ http.server.ThreadingHTTPServer(('127.0.0.1',port),H).serve_forever()
         self.assertEqual(result['answer'], '')
         self.assertEqual(result['reasoning'], 'private reasoning')
 
-    def test_inline_reasoning_is_separate_from_answer(self):
-        port = self._engine({'choices': [{'message': {'content': '<think>private</think> B70-OK'}, 'finish_reason': 'stop'}]})
+    def test_reasoning_in_the_separate_field_passes(self):
+        port = self._engine({'choices': [{'message': {'content': 'B70-OK', 'reasoning': 'private'}, 'finish_reason': 'stop'}]})
         result = runtime.test_prompt({'port': port})
         self.assertTrue(result['ok'])
+        self.assertEqual(result['answer'], 'B70-OK')
+        self.assertEqual(result['reasoning'], 'private')
+        self.assertEqual(result['error'], '')
+
+    def test_reasoning_inside_the_answer_fails_the_check(self):
+        # the engine started without a reasoning parser: thinking markup is in `content`
+        for content in ('<think>private</think> B70-OK',
+                        "Here's a thinking process: 1. Reply. B70-OK </think>  B70-OK",
+                        'B70-OK <think>still thinking'):
+            with self.subTest(content=content):
+                port = self._engine({'choices': [{'message': {'content': content, 'reasoning': None}, 'finish_reason': 'stop'}]})
+                result = runtime.test_prompt({'port': port})
+                self.assertFalse(result['ok'])
+                self.assertEqual(result['error'], 'The engine returns its reasoning inside the answer. '
+                                                  'The recipe needs a reasoning parser.')
+
+    def test_inline_reasoning_is_still_split_from_the_answer_it_reports(self):
+        port = self._engine({'choices': [{'message': {'content': '<think>private</think> B70-OK'}, 'finish_reason': 'stop'}]})
+        result = runtime.test_prompt({'port': port})
         self.assertEqual(result['answer'], 'B70-OK')
         self.assertEqual(result['reasoning'], 'private')
 
