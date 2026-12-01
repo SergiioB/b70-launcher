@@ -115,7 +115,7 @@ class TestBuildLlamaCppDocker(LauncherStateCase):
 class TestBuildLlamaCppNative(LauncherStateCase):
     def setUp(self):
         super().setUp()
-        self.bin = write_file(TMP / "fake-bin" / "llama-server")
+        self.bin = write_file(TMP / "fake-bin" / "llama-server", mode=0o755)
         catalog.SETTINGS["llama_bin"] = str(self.bin)
 
     def test_native_tokens_and_env(self):
@@ -149,7 +149,7 @@ class TestBuildLlamaCppNative(LauncherStateCase):
         self.assertEqual(b["tokens"][0], "docker")
 
     def test_tilde_llama_bin(self):
-        f = write_file(FAKE_HOME / "bin" / "llama-server")
+        f = write_file(FAKE_HOME / "bin" / "llama-server", mode=0o755)
         catalog.SETTINGS["llama_bin"] = "~/bin/llama-server"
         b = builders.build(cfg(model_id="qwen36-35b", engine="llamacpp"))
         self.assertTrue(b["native"])
@@ -201,7 +201,7 @@ class TestBuildDraftModel(LauncherStateCase):
 
     def test_draft_flags_native_host_path(self):
         catalog.SETTINGS["llama_bin"] = str(
-            write_file(TMP / "fake-bin" / "llama-server"))
+            write_file(TMP / "fake-bin" / "llama-server", mode=0o755))
         b = builders.build(cfg(model_id="qwen38-flashnext", engine="llamacpp"))
         t = b["tokens"]
         self.assertEqual(t[t.index("-md") + 1], str(self.draft))

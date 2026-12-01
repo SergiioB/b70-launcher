@@ -13,7 +13,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from . import catalog, hardware, launch_errors, paths
+from . import catalog, hardware, images, launch_errors, paths
 from .builders.common import rid_for
 from .locks import LOCK, STATE_LOCK
 
@@ -379,12 +379,48 @@ def _docker_free_gb(sock):
         return None
 
 
-def _pull_image(entry, image):
+def _isolated_root(sock):
+    """Where a non-default Docker daemon keeps its images when it is not up yet.
+
+    The isolated EXL3 dockerd only runs during a launch, so its store is named
+    by settings (``exl3_data_root``) instead of asked from `docker info`."""
+    if not sock or sock == launch_errors.default_docker_sock(os.environ):
+        return None
+    root = str(Path(catalog.SETTINGS.get("exl3_data_root")
+                    or "~/.local/share/b70-exl3").expanduser())
+    return root + "-docker"
+
+
+def image_facts(image, sock="", copy_from=None, wait=None, local_size=None):
+    """Sizes and free space for one engine image, for a message.
+
+    Never raises and never parks a caller on the registry: the compressed size
+    comes from `images` (cached, asked in a background thread), the free space
+    from the store that would receive the image on this socket.
+    """
+    try:
+        return images.plan(image, sock, copy_from=copy_from,
+                           fallback_root=_isolated_root(sock), wait=wait,
+                           local_size=local_size)
+    except Exception:  # noqa: BLE001 — a message without numbers still gets written
+        return None
+
+
+def _free_gb(facts):
+    """The plan's free space in GiB for the entry's pull block, or None."""
+    free = (facts or {}).get("free_bytes")
+    return round(free / 1073741824, 1) if isinstance(free, (int, float)) else None
+
+
+def _pull_image(entry, image, facts=None):
     """`docker pull` the pinned image, streaming its output into the engine
     log and its progress onto ``entry['pull']``. Raises a LaunchFailure when
-    the pull fails; returns early when the launch was stopped meanwhile."""
+    the pull fails; returns early when the launch was stopped meanwhile.
+
+    ``facts`` is the plan from :func:`image_facts` (already measured for the
+    disk check), so Docker is not asked twice for its store."""
     sock = entry["docker_sock"]
-    free_gb = _docker_free_gb(sock)  # asks Docker: outside the lock
+    free_gb = _free_gb(facts) if facts is not None else _docker_free_gb(sock)  # outside the lock
     with LOCK:
         if entry["status"] != "starting":
             return False
@@ -463,6 +499,120 @@ def _pull_image(entry, image):
     return True
 
 
+def _copy_image(entry, image, src_sock, free_gb=None):
+    """Copy the image out of the main Docker store into this daemon's own
+    store (``docker save | docker load``), with the progress a pull shows.
+
+    Nothing is downloaded: the bytes come from the image the main daemon
+    already holds. When the main store will not hand it over, the launch falls
+    back to a download instead of failing."""
+    sock = entry["docker_sock"]
+    size = (images.has_image(image, src_sock) or {}).get("size_bytes")
+    with LOCK:
+        if entry["status"] != "starting":
+            return False
+        entry["phase"] = "pulling image"
+        entry["pull"] = {"image": image, "label": launch_errors.short_image(image),
+                         "note": launch_errors.COPY_NOTE, "pct": None, "mode": "copy",
+                         "layers_done": 0, "layers_total": 0, "source": src_sock,
+                         "detail": "copying from your main Docker store",
+                         "started": time.time(), "finished": None,
+                         "free_gb": free_gb if free_gb is not None else _docker_free_gb(sock)}
+    done = 0
+    save = load = None
+    src_rc = rc = None
+    worked = []
+    with open(entry["log"], "ab") as log:
+        log.write((f"Copying engine image {image} from the main Docker store "
+                   f"(docker save | docker -H unix://{sock} load): no download.\n").encode())
+        log.flush()
+        try:
+            save = subprocess.Popen(docker_cmd(src_sock) + ["save", image],
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    start_new_session=True)
+            load = subprocess.Popen(docker_cmd(sock) + ["load"], stdin=subprocess.PIPE,
+                                    stdout=log, stderr=subprocess.STDOUT,
+                                    start_new_session=True)
+        except OSError as exc:
+            raise _spawn_failure(exc, ["docker"]) from exc
+        with LOCK:
+            entry["_pull"] = {"proc": load, "src": save}
+        try:
+            last = 0.0
+
+            def publish(force=False):
+                nonlocal last
+                now = time.monotonic()
+                if not force and now - last < PULL_UPDATE_S:
+                    return
+                last = now
+                pct = round(min(100, done / size * 100)) if size else None
+                detail = (f"{launch_errors.human_bytes(done)} of {launch_errors.human_bytes(size)} copied"
+                          if size else f"{launch_errors.human_bytes(done)} copied")
+                with LOCK:
+                    if entry["status"] == "starting":
+                        entry["pull"].update(pct=pct, detail=detail)
+
+            # 1 MiB chunks: `save` streams a tar, so counting bytes gives an
+            # honest percentage against Docker's own size for the image
+            for chunk in iter(lambda: save.stdout.read1(1 << 20), b""):
+                load.stdin.write(chunk)
+                done += len(chunk)
+                publish()
+            load.stdin.close()
+            src_rc = save.wait()
+            rc = load.wait()
+            publish(force=True)
+        finally:
+            for proc in (load, save):
+                if proc is not None and proc.poll() is None:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait()
+            if save is not None and save.stderr is not None:
+                try:
+                    text = save.stderr.read() or b""
+                except (OSError, ValueError):
+                    text = b""
+                worked = [line for line in text.decode("utf-8", "replace").splitlines()
+                          if line.strip()][-20:]
+            for stream in (save.stdout if save else None, save.stderr if save else None,
+                           load.stdin if load else None):
+                if stream is not None and not stream.closed:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            with LOCK:
+                entry.pop("_pull", None)
+                if entry.get("pull") and entry["pull"].get("finished") is None:
+                    entry["pull"].update(finished=time.time(), detail="image copied")
+                if entry["status"] == "starting":
+                    entry["phase"] = "starting process"
+    with LOCK:
+        stopped = entry["status"] != "starting"
+    if stopped:
+        return False
+    if src_rc:
+        # the main store would not hand it over (a pruned layer, a busy daemon):
+        # download it instead of failing the launch over it
+        with open(entry["log"], "ab") as log:
+            log.write(("The main Docker store could not export the image"
+                       + (f" ({worked[-1][:200]})" if worked else "")
+                       + "; downloading it instead.\n").encode())
+        _pull_image(entry, image)
+        return True
+    if rc:
+        text = "\n".join(worked)
+        raise launch_errors.classify_docker(text, image=image) or \
+            LaunchFailure("docker_error",
+                          f"Docker could not load the copied engine image "
+                          f"{launch_errors.short_image(image)}.",
+                          [f"Run it by hand to see the full error: `docker save {image} | "
+                           f"docker -H unix://{sock} load`.", "Check Docker: `docker info`."],
+                          image=image, exitcode=rc, log_tail=launch_errors.log_tail(text))
+    return True
+
+
 def _spawn_failure(exc, argv):
     """A LaunchFailure for the OSError Popen raised for ``argv``."""
     if isinstance(exc, FileNotFoundError):
@@ -529,11 +679,17 @@ def image_present(built, sock=None):
 
 
 def _ensure_image(entry, built):
-    """The engine image is local, or pulled now with visible progress — only
-    when the user asked for it (``cfg['pull']``). An image built on this
-    computer (Strata: ``image_hint``) is never pulled: refused with its hint."""
+    """The engine image is local, or copied from the main Docker store, or
+    pulled now with visible progress — only when the user asked for it
+    (``cfg['pull']``). An image built on this computer (Strata: ``image_hint``)
+    is never pulled: refused with its hint.
+
+    An isolated daemon (EXL3) has a store of its own, so an image the main
+    Docker store already holds is invisible to it: that case says so and
+    copies instead of claiming the image is not on this computer."""
     image = built.get("effective_binary")
-    if not image or image_present(built, entry["docker_sock"]):
+    sock = entry["docker_sock"]
+    if not image or image_present(built, sock):
         return
     if built.get("image_hint"):
         # built here, never pulled (Strata): refuse with the build hint
@@ -541,10 +697,25 @@ def _ensure_image(entry, built):
             "image_missing",
             f"Engine image is not on this machine: {image}. {built['image_hint']}",
             [built["image_hint"]], image=image)
-    if not (entry.get("cfg") or {}).get("pull"):
-        raise launch_errors.image_not_pulled(image, entry.get("model_id") or "", entry.get("engine") or "",
-                                             path=(entry.get("cfg") or {}).get("custom_path"))
-    _pull_image(entry, image)
+    cfg = entry.get("cfg") or {}
+    model_id, engine = entry.get("model_id") or "", entry.get("engine") or ""
+    copy = images.copy_source(image, sock)
+    copy_from = copy["socket"] if copy else None
+    facts = image_facts(image, sock, copy_from, local_size=(copy or {}).get("size_bytes"))
+    if not cfg.get("pull"):
+        label = (f"the isolated daemon's own image store ({facts.get('store')})"
+                 if copy_from is not None and (facts or {}).get("store") else "")
+        raise launch_errors.image_not_pulled(
+            image, model_id, engine, path=cfg.get("custom_path"), facts=facts,
+            target_sock=sock, store_label=label)
+    if facts and facts.get("known") and not facts.get("ok") and not cfg.get("pull_anyway"):
+        # never fill the disk other containers live on without saying so first
+        raise launch_errors.disk_low(image, facts, model_id=model_id, engine=engine,
+                                     path=cfg.get("custom_path"), target_sock=sock)
+    if copy_from is not None:
+        _copy_image(entry, image, copy_from, free_gb=_free_gb(facts))
+    else:
+        _pull_image(entry, image, facts=facts)
 
 
 def _start(entry, built):
@@ -574,6 +745,7 @@ def _start(entry, built):
         with LOCK:
             if entry["status"] != "starting":
                 return
+            entry["engine_started_at"] = time.time()
             with open(entry["log"], "ab") as log:
                 try:
                     entry["proc"] = subprocess.Popen(built["tokens"], env=env, stdout=log,
@@ -684,7 +856,9 @@ def servers_snapshot():
                 e["phase"] = "ready"
                 if e.get("ready_at") is None:
                     e["ready_at"] = time.time()
-                    e["load_s"] = round(e["ready_at"] - e.get("launch_ts", e["ready_at"]), 1)
+                    # a download or a copy is not loading: measure the engine
+                    started = e.get("engine_started_at") or e.get("launch_ts", e["ready_at"])
+                    e["load_s"] = round(e["ready_at"] - started, 1)
                     changed = True
                     sync = True
                 if e["test"].get("state") == "pending" and not e.get("cfg", {}).get("no_test"):
@@ -1079,10 +1253,13 @@ def stop_server(rid):
     if not e:
         return stop_foreign(rid)
     try:
-        pull = (e.get("_pull") or {}).get("proc")
-        if pull is not None and pull.poll() is None:
-            # an image download still running: the client owns it, killing it cancels
-            os.killpg(pull.pid, signal.SIGKILL)
+        pull = (e.get("_pull") or {})
+        for key in ("proc", "src"):
+            proc = pull.get(key)
+            if proc is not None and proc.poll() is None:
+                # an image download (or the save side of a copy) still running:
+                # the client owns it, killing it cancels
+                os.killpg(proc.pid, signal.SIGKILL)
         if e.get("cname") and not e.get("native"):
             _stop_container(e)
         proc = e.get("proc")

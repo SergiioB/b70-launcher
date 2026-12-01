@@ -34,6 +34,8 @@ LOG_READ_BYTES = 65536
 DEFAULT_TIMEOUT_S = 900  # `b70 launch --timeout`; a load past this with no history is slow
 PULL_NOTE = ("The first launch of a recipe downloads its engine image. "
              "This happens once; later launches start straight away.")
+COPY_NOTE = ("The same image is already in your main Docker store; it is copied into the "
+             "isolated daemon's own store instead of being downloaded again.")
 
 TITLES = {
     "docker_missing": "Docker is not installed",
@@ -50,6 +52,7 @@ TITLES = {
     "image_auth": "The registry refused the image download",
     "image_rate_limited": "The registry is limiting downloads",
     "disk_full": "The disk filled up",
+    "disk_low": "Not enough free disk for the engine image",
     "network": "The engine image could not be downloaded",
     "port_in_use": "That port is already taken",
     "gpu_none": "No GPU was found",
@@ -192,19 +195,112 @@ def launch_cmd(model_id, engine, *flags, path=None):
     return "`" + " ".join(shlex.quote(w) for w in words) + "`"
 
 
-def image_not_pulled(image, model_id, engine, path=None):
+def image_registry(image):
+    """The registry a user recognises for an image reference."""
+    first = str(image or "").split("/", 1)[0]
+    return first if "/" in str(image or "") and ("." in first or ":" in first or first == "localhost") \
+        else "Docker Hub"
+
+
+def pull_cost(facts):
+    """What getting the image costs, in sentences: the download, the space it
+    takes unpacked, and what is free where it lands. Empty when nothing could
+    be measured — the caller still says the size is unknown."""
+    facts = facts or {}
+    out = []
+    copy_from = facts.get("copy_from")
+    compressed = facts.get("compressed_bytes")
+    unpacked = facts.get("unpacked_bytes")
+    if copy_from is not None and unpacked:
+        out.append(f"Copying it into that store takes {human_bytes(unpacked)} "
+                   "(Docker's own size for the image).")
+    elif compressed:
+        out.append(f"The download is {human_bytes(compressed)} from "
+                   f"{facts.get('registry') or 'the registry'} (the registry's own size for "
+                   f"linux/amd64); once Docker unpacks it, it takes about {human_bytes(unpacked)} "
+                   "on disk (estimate: about four times the download).")
+    elif unpacked:
+        out.append(f"It takes about {human_bytes(unpacked)} on disk (estimate).")
+    free = facts.get("free_bytes")
+    if free is not None:
+        store = facts.get("store") or "Docker's store"
+        sentence = f"{store} has {human_bytes(free)} free"
+        after = facts.get("after_bytes")
+        if after is not None and facts.get("need_bytes"):
+            sentence += (f"; afterwards about {human_bytes(after)} would be left" if after >= 0
+                         else f"; this needs {human_bytes(-after)} more than it has free")
+        out.append(sentence + ".")
+    elif facts.get("store"):
+        out.append(f"Docker keeps it in {facts['store']} (free space unknown).")
+    return out
+
+
+def image_not_pulled(image, model_id, engine, path=None, facts=None, target_sock="",
+                     store_label=""):
     """A launch that needs a multi-GB engine image first. Never a silent pull:
-    the user says yes (`--pull`, the app's button, or the CLI's question)."""
-    first = image.split("/", 1)[0]
-    registry = first if "/" in image and ("." in first or ":" in first or first == "localhost") else "Docker Hub"
-    return LaunchFailure(
-        "image_not_pulled",
-        f"{short_image(image)} is not on this computer. Launching needs it first: a one-time download "
-        f"of several GB from {registry}, the exact pinned version. Nothing was downloaded.",
-        [f"Download it and launch: {launch_cmd(model_id, engine, '--pull', path=path)}"
-         if launch_cmd(model_id, engine, path=path) else "Launch again with `--pull`.",
-         "In the app: press Download image and launch."],
-        image=image)
+    the user says yes (`--pull`, the app's button, or the CLI's question).
+
+    ``facts`` are the numbers from ``images.plan()`` — the download size, the
+    estimate unpacked, the free space of the store that would receive it, and
+    ``copy_from`` when the same digest already sits in the main Docker store.
+    An image that is on this computer is never called missing: this says where
+    it is and offers the copy instead of the download."""
+    label = short_image(image)
+    cmd = launch_cmd(model_id, engine, "--pull", path=path)
+    if (facts or {}).get("copy_from") is not None:
+        where = store_label or "the isolated daemon's own image store"
+        message = (f"{label} is on this computer, in your main Docker store, but not in {where}, "
+                   "which cannot see it. Launching needs it there first; nothing has to be "
+                   "downloaded.")
+        steps = [f"Copy it there and launch: {cmd}" if cmd else "Launch again with `--pull`.",
+                 "Or copy it by hand: `docker save "
+                 f"{image} | docker -H unix://{target_sock or '<socket>'} load`.",
+                 "In the app: press Download image and launch."]
+    else:
+        message = (f"{label} is not on this computer. Launching needs it first: a one-time "
+                   f"download of several GB from {image_registry(image)}, the exact pinned "
+                   "version.")
+        steps = [f"Download it and launch: {cmd}" if cmd else "Launch again with `--pull`.",
+                 "In the app: press Download image and launch."]
+    message = " ".join([message] + pull_cost(facts) + ["Nothing was downloaded."])
+    details = {"image": image, "estimate": True}
+    details.update({k: v for k, v in (facts or {}).items() if v is not None})
+    details["disk_ok"] = (facts or {}).get("ok")
+    return LaunchFailure("image_not_pulled", message, steps, **details)
+
+
+def disk_low(image, facts, model_id="", engine="", path=None, target_sock="",
+             override_flag="--pull-anyway"):
+    """The estimate would leave the store too full: refuse the pull and say by
+    how much, unless the user passes ``--pull-anyway``."""
+    facts = facts or {}
+    need, free = facts.get("need_bytes"), facts.get("free_bytes")
+    after, floor = facts.get("after_bytes"), facts.get("floor_bytes")
+    store = facts.get("store") or "Docker's store"
+    copying = facts.get("copy_from") is not None
+    need_text = (f"about {human_bytes(need)} on disk" if need else "more space than it has")
+    compressed = facts.get("compressed_bytes")
+    message = (f"Not enough room for {short_image(image)}: getting it needs {need_text}"
+               + (f" (a {human_bytes(compressed)} download)" if compressed and not copying else "")
+               + f", and {store} has {human_bytes(free)} free. "
+               + (f"It does not fit: {human_bytes(-after)} short."
+                  if after is not None and after < 0 else
+                  f"Afterwards {human_bytes(after)} would be left, under the "
+                  f"{human_bytes(floor)} the launcher keeps free.")
+               + " Nothing was downloaded.")
+    steps = [f"Free space on {store}: `b70 storage` lists what the launcher uses, and "
+             "`b70 rm --suggested -y` removes what nothing uses.",
+             "Or move Docker's image store to a larger disk (`data-root` in "
+             "/etc/docker/daemon.json), then restart Docker."]
+    if target_sock:
+        steps[1] = ("Or set \"exl3_data_root\" in settings-override.json to a folder on a larger "
+                    "disk: the isolated daemon keeps its images in <exl3_data_root>-docker.")
+    cmd = launch_cmd(model_id, engine, "--pull", override_flag, path=path)
+    steps.append(f"Or go ahead anyway, accepting the risk: {cmd}" if cmd else
+                 f"Or go ahead anyway with `{override_flag}`.")
+    details = {"image": image, "estimate": True}
+    details.update({k: v for k, v in facts.items() if v is not None})
+    return LaunchFailure("disk_low", message, steps, **details)
 
 
 def short_image(image):
@@ -914,8 +1010,11 @@ def usual_load(entry):
 
 
 def elapsed_s(entry, now=None):
+    """Seconds since the engine itself started. A launch that had to download
+    or copy its image first does not count that time as loading: ``load_s``,
+    ``load_expected_s`` and the slow-load note are all about the engine."""
     now = time.time() if now is None else now
-    start = entry.get("launch_ts") or entry.get("started_at")
+    start = entry.get("engine_started_at") or entry.get("launch_ts") or entry.get("started_at")
     return max(0, now - start) if start else None
 
 
@@ -926,6 +1025,9 @@ def slow_load(entry, now=None):
     elapsed = elapsed_s(entry, now)
     if elapsed is None or entry.get("status") != "starting":
         return None
+    pull = entry.get("pull") or {}
+    if pull and not pull.get("finished"):
+        return None  # an image download is not a slow load
     expected = entry.get("load_expected_s")
     limit = max(expected * 2, expected + 120) if expected else DEFAULT_TIMEOUT_S
     if elapsed < limit:

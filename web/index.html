@@ -1151,7 +1151,7 @@ function renderSessionLive(e){const box=$('session-live');if(!box)return;
   if(sig!==S.sig.live){S.sig.live=sig;
     if(e.status==='starting'){
       const known=pull?pull.pct!=null:!!exp;
-      const name=pull?'Engine image download':'Model load progress';
+      const name=pull?(pull.mode==='copy'?'Engine image copy (no download)':'Engine image download'):'Model load progress';
       box.innerHTML=`<div class="load"><div class="load-line numbers"><span id="load-elapsed"></span><span id="load-usual"></span></div>
         <div class="loadbar${known?'':' unknown'}" id="load-bar" role="progressbar" aria-label="${name}"${known?' aria-valuemin="0" aria-valuemax="100"':''}><i id="load-fill"></i></div>
         ${pull?`<p class="hint">${esc(pull.note||'')} <code>${esc(pull.label||pull.image||'')}</code>${pull.free_gb!=null?` · ${esc(pull.free_gb)} GiB free on Docker's disk`:''}</p>`:''}</div>
@@ -1169,7 +1169,7 @@ function renderSessionLive(e){const box=$('session-live');if(!box)return;
           <table class="nums" aria-labelledby="agents-heading"><thead><tr><th scope="col">Agent</th><th scope="col">Requests</th><th scope="col">Tokens out</th></tr></thead>
           <tbody>${agents.map(([id,c])=>`<tr><td>${esc(clientLabel(id))}</td><td>${fmt(c.requests||0)}</td><td>${fmt(c.tokens_out||0)}</td></tr>`).join('')}</tbody></table></div>`:'');}
     else box.innerHTML='';}
-  if(e.status==='starting'){const t=nowS()-(e.launch_ts||e.started_at||nowS());const pull=pulling(e);
+  if(e.status==='starting'){const t=nowS()-(e.engine_started_at||e.launch_ts||e.started_at||nowS());const pull=pulling(e);
     $('load-elapsed').textContent=`${elapsed(t)} elapsed`;
     const usual=pull?(pull.detail||'asking Docker for the image'):exp?(t>exp?`Usually about ${elapsed(exp)}; taking longer`:`Usually about ${elapsed(exp)}`):firstLoadNote(e);
     $('load-usual').textContent=!pull&&exp&&last!=null&&Math.round(last)!==Math.round(exp)?`${usual} · last load ${elapsed(last)}`:usual;
@@ -1370,8 +1370,8 @@ function renderAction(){const r=recipe();const button=$('primary');
     const blockers=S.state?.preflight.blockers_by_kind?.[category]||[];
     const mt=match();
     if(e?.status==='starting'){text='Loading model';const exp=e.load_expected_s;const pull=pulling(e);
-      const t=elapsed(nowS()-(e.launch_ts||e.started_at||nowS()));
-      status=pull?`Pulling engine image${pull.pct!=null?` ${pull.pct}%`:''} · ${t} · ${pull.detail||''}`
+      const t=elapsed(nowS()-(e.engine_started_at||e.launch_ts||e.started_at||nowS()));
+      status=pull?`${pull.mode==='copy'?'Copying':'Pulling'} engine image${pull.pct!=null?` ${pull.pct}%`:''} · ${t} · ${pull.detail||''}`
         :`${e.phase||'Starting'} · ${t}${exp?` of about ${elapsed(exp)}`:''}${e.slow_load?' · slower than usual':''}`;button.disabled=true;}
     else if(e?.status==='running'){text=$('client').value==='none'?'Copy endpoint':`Open ${clientLabel($('client').value)}`;S.action='open';
       status=`Ready on ${e.endpoint}`;button.disabled=false;}
@@ -1831,8 +1831,10 @@ async function primaryAction(){if(S.request)return;error('action-error','');
       let result;
       try{result=await api('/api/launch',cfg());}
       catch(err){if(err.detail?.error_code!=='image_not_pulled')throw err;
-        // never a surprise download: name the image and ask, like a model download
-        if(!confirm(`${err.detail.error}\n\nDownload the engine image now, then launch?`))throw err;
+        // never a surprise download: the message carries the download size, the
+        // estimate unpacked and the free space of the store that would receive it
+        const d=err.detail,verb=d.copy_from!=null?'Copy':'Download';
+        if(!confirm(`${d.error}\n\n${verb} the engine image now, then launch?`))throw err;
         result=await api('/api/launch',{...cfg(),pull:true});}
       if(result.error)throw new Error(result.error);
       toast('Launch started');await poll();}

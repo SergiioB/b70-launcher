@@ -46,6 +46,8 @@ disk — that made the result depend on who ran the suite.
 | `test_stop_and_ports.py` | Stopping and what a half-stopped entry blocks, on a stateful fake `docker` on PATH (a container is a file; `stop` sleeps, fails or removes it; no real container or GPU): a stop that takes 16 s (past the old 15 s bound), exits non-zero or times out but ends with the container gone reports `stopped`; only a container that really still runs is `stop_failed`, with the reason; a `stopping`/`stop_failed` entry whose container or pid is gone no longer blocks the port or the GPU (reconciled by launch and by the snapshot), one whose process still runs does; the refusal says "being stopped" / "could not be stopped and is still running", never "still loading"; `b70 status` and `/api/servers` show such an entry with the port/GPU it blocks and `b70 stop <id>`; `b70 stop` waits long enough and asks the daemon after a client timeout; a stopped entry never answers for a reused port (`test_prompt` by port or id, `b70 test` sends its id), and a stopped entry never reads "ready"; a Docker that does not answer (down, hung) keeps entries blocking, never frees a port or card, and `/api/state` asks it once per socket, briefly; `b70 stop` with no name stops the single live engine next to a stuck leftover; `/api/harness` by port and `entry_for_port` prefer the live entry in every order; a stuck entry is adopted as `stop_failed` after a restart. |
 | `test_downloads.py` | Download progress against a local throttled `http.server` with Range support standing in for huggingface.co (`downloads.HF` and `hf_files` are patched; a second server on 127.0.0.2 plays the CDN; no network, HF token env cleared): entry fields (`model_id`, `file`, `files_done`/`files_total`, `started`/`finished`, `resumed_bytes`), sliding-window `speed` that survives file boundaries (plus a fake-clock window/stall test), falling `eta`; `.part` + complete-file resume counted in plan `partial_bytes`/`remaining_bytes` and `resumed_bytes`; `enough` judged on remaining bytes; oversized `.part` refused; cancel keeps the `.part` and the next start resumes it with a Range request; gated plan without a token refused (`gated`/`hf_token`/`repo_url`); 401/403 stop after one attempt with `error_code` `gated`/`auth` and keep the `.part`; the token reaches only the HF origin (kept on same-origin redirects, dropped on CDN redirects); token lookup order (env over `$HF_HOME/token` over the XDG/home cache file). |
 
+| `test_images.py` | Engine images end to end, on a fake `docker` and a fake registry: a `llama_bin` that is missing or not executable warns with its path and the container that runs instead (a usable one still runs natively); the registry manifest behind an anonymous bearer token gives the linux/amd64 compressed size (cached, arm64 ignored, an unaskable registry says unknown); `image_not_pulled` carries the download size, the four-times estimate unpacked and the free space of the store that would receive it; a pull whose estimate would leave the disk under 10 GiB / 10% is refused as `disk_low` with the shortfall, and `pull_anyway` overrides it; an isolated daemon whose target store lacks a digest the main Docker store holds says so and copies it (`docker save`/`docker load`, `pull.mode` `copy`, never `pull`), falling back to a download when the main store cannot export it; `load_s` is measured from `engine_started_at`, so a download is neither load time nor a slow load. |
+
 ## Isolation guarantees
 
 - `support_env` sets `HOME` and `XDG_STATE_HOME` to a temp dir **before**
@@ -86,7 +88,15 @@ disk — that made the result depend on who ran the suite.
 - Cases that need a file from another repo skip unless it is named explicitly:
   `B70_CHANNEL_DIR` (release-channel files) and `B70_GET_SH` (the published
   `get.sh`). Nothing defaults to a path under a developer's home.
+- `images.PROBE_WAIT_S` is `0` for the whole suite (`support_env` sets it), so
+  an engine-image size is answered from the cache and nothing reaches a
+  registry. `test_images.py` raises it for its own scope, where a
+  `ThreadingHTTPServer` on 127.0.0.1 plays the registry (anonymous bearer
+  token, OCI index, linux/amd64 manifest) and `shutil.disk_usage` is mocked.
 - `test_launch_errors.py` runs real launches only against its fake `docker`
   (a script that answers `image`, `info`, `pull`, `stop`, `rm`, `run` from
   environment variables and records every call); no real Docker command,
   engine image or GPU is ever reached, and nothing reads the real `/sys`.
+- `test_images.py` uses the same trick with a fake `docker` that also answers
+  `save` and `load`, per socket (main daemon vs isolated), and a fake registry
+  on 127.0.0.1 for manifests and anonymous tokens.
