@@ -13,6 +13,7 @@ import sys
 import os
 import shutil
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -575,6 +576,35 @@ print(json.dumps(out))
 _DOCKER_CG_RE = re.compile(r"(?:docker[-/]|containers/)([0-9a-f]{64})")
 
 
+DOCKER_PROBE_S = 3  # one bound for every per-socket docker query on the state path
+
+
+def docker_on_sockets(args, sockets, timeout=None):
+    """Run `docker [-H unix://sock] <args>` on every socket at once and return
+    {sock: stdout} for the ones that answered in time. A hung daemon costs one
+    ``timeout`` in total, however many sockets there are (they are asked in
+    parallel); a socket that did not answer is simply absent (unknown)."""
+    out, lock = {}, threading.Lock()
+    timeout = DOCKER_PROBE_S if timeout is None else timeout
+
+    def ask(sock):
+        cmd = ["docker"] + (["-H", f"unix://{sock}"] if sock else [])
+        try:
+            res = subprocess.run(cmd + list(args), capture_output=True, text=True, timeout=timeout)
+        except (OSError, subprocess.TimeoutExpired):
+            return
+        with lock:
+            out[sock] = res
+
+    threads = [threading.Thread(target=ask, args=(sock,), daemon=True) for sock in sockets]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout + 1)
+    with lock:
+        return dict(out)
+
+
 def _resolve_foreign_containers(clients):
     """Map 64-hex container IDs found in client cgroups to container metadata."""
     cids = {}
@@ -584,24 +614,17 @@ def _resolve_foreign_containers(clients):
             cids.setdefault(m.group(1), None)
     if not cids or not shutil.which("docker"):
         return {}
-    for sock in recipe_sockets():
-        unresolved = [cid for cid, info in cids.items() if info is None]
-        if not unresolved:
-            break
-        try:
-            cmd = ["docker"] + (["-H", f"unix://{sock}"] if sock else [])
-            res = subprocess.run(
-                cmd + ["inspect", "--format", "{{.Id}}\t{{.Name}}\t{{.Config.Image}}", *unresolved],
-                capture_output=True, text=True, timeout=3)
-            for line in res.stdout.splitlines():
-                parts = line.split("\t")
-                if len(parts) >= 2 and len(parts[0]) == 64:
-                    cname = parts[1].lstrip("/")
-                    img = parts[2] if len(parts) > 2 else ""
-                    cids[parts[0]] = {"id": cname, "cid": parts[0], "cname": cname,
-                                      "image": img, "docker_sock": sock}
-        except (OSError, subprocess.TimeoutExpired):
-            pass
+    # a container lives on exactly one daemon: ask every socket at once
+    sockets = sorted(recipe_sockets())  # "" first: the main daemon wins a (theoretical) tie
+    answers = docker_on_sockets(["inspect", "--format", "{{.Id}}\t{{.Name}}\t{{.Config.Image}}", *cids], sockets)
+    for sock in sockets:
+        for line in (answers[sock].stdout if sock in answers else "").splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 2 and len(parts[0]) == 64 and cids.get(parts[0]) is None:
+                cname = parts[1].lstrip("/")
+                img = parts[2] if len(parts) > 2 else ""
+                cids[parts[0]] = {"id": cname, "cid": parts[0], "cname": cname,
+                                  "image": img, "docker_sock": sock}
     return {k: v for k, v in cids.items() if v is not None}
 
 
@@ -614,14 +637,9 @@ def enrich_busy(preflight, owned_gpus=(), owned_cnames=(), owned_pids=()):
     owned_pids = {int(p) for p in owned_pids if p}
     owned_ids = []
     if owned_cnames and shutil.which("docker"):
-        for sock in recipe_sockets():
-            try:
-                cmd = ["docker"] + (["-H", f"unix://{sock}"] if sock else [])
-                result = subprocess.run(cmd + ["inspect", "--format", "{{.Id}}", *owned_cnames],
-                                        capture_output=True, text=True, timeout=3)
-                owned_ids.extend(x for x in result.stdout.splitlines() if len(x) == 64)
-            except (OSError, subprocess.TimeoutExpired):
-                pass
+        answers = docker_on_sockets(["inspect", "--format", "{{.Id}}", *owned_cnames], recipe_sockets())
+        for res in answers.values():
+            owned_ids.extend(x for x in res.stdout.splitlines() if len(x) == 64)
     all_clients = gpu_clients()
     # desktop shells hold a render node but are not a busy workload — they only
     # feed the display/desktop_vram fields and the stoppable-clients list

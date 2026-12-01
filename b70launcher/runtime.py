@@ -956,16 +956,26 @@ def servers_snapshot():
             if p.poll() is not None:
                 TRANSIENT_PROCS.remove(p)
     # one `docker inspect` per socket covers the live engines and the stuck
-    # ones; a socket with only stuck entries gets the short bound
-    groups, live_socks = {}, set()
+    # ones, all sockets at once and with one short bound: no answer is
+    # "unknown", which keeps a live engine live and a stuck one blocking
+    groups = {}
     for e in entries:
         if e.get("status") in HOLDING_STATES and e.get("cname") and not e.get("native"):
-            sock = e.get("docker_sock", "")
-            groups.setdefault(sock, []).append(e["cname"])
-            if e["status"] in LIVE_STATES:
-                live_socks.add(sock)
-    statuses = {sock: docker_containers_status(names, sock, 10 if sock in live_socks else STALE_CHECK_S)
-                for sock, names in groups.items()}
+            groups.setdefault(e.get("docker_sock", ""), []).append(e["cname"])
+    answers, lock = {}, threading.Lock()
+
+    def ask(sock, names):
+        got = docker_containers_status(names, sock, STALE_CHECK_S)
+        with lock:
+            answers[sock] = got
+
+    askers = [threading.Thread(target=ask, args=item, daemon=True) for item in groups.items()]
+    for t in askers:
+        t.start()
+    for t in askers:
+        t.join(STALE_CHECK_S + 1)
+    with lock:  # a late answer lands in `answers` only, never in what this snapshot decides on
+        statuses = {sock: answers.get(sock) for sock in groups}
     reconcile_stale_stops(statuses, entries)
     changed = False
     for e in entries:
