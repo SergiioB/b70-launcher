@@ -98,20 +98,24 @@ def build_llamacpp(b):
         if b.kind == "gguf-tiered":
             b.env["LLAMA_ATTN_ROT_DISABLE"] = "1"
         host = "127.0.0.1"  # native: never expose an unauthenticated server to the LAN
+        listen = b.port
     else:
         host = "0.0.0.0"  # inside the container; only 127.0.0.1 is published
+        # the image's own HEALTHCHECK asks localhost:8080: listening anywhere
+        # else made every container report "(unhealthy)" while it served
+        listen = int(recipe.get("inner_port", 8080))
         cname = common.cname_for(model["id"], "sycl", b.port)
         tokens = common.run_head(cname) + common.labels_for(cfg, b.port)
         if not IS_WIN:
             tokens += common.dri_args(b)
         tokens += ["--ipc=host", "-v", f"{Path(str(mount_src)).expanduser()}:{mount_dst}:ro",
-                   "-p", f"127.0.0.1:{b.port}:{b.port}", "-e", "ZES_ENABLE_SYSMAN=1"] + [
+                   "-p", f"127.0.0.1:{b.port}:{listen}", "-e", "ZES_ENABLE_SYSMAN=1"] + [
             x for k, v in recipe_env.items() for x in ("-e", f"{k}={v}")] + b.envargs + [
             recipe["image"]]
         model_arg = gpath
     # --alias: /v1/models must report the short name the agents are configured
     # with, not the full .gguf path
-    tokens += ["-m", model_arg, "--alias", Path(gpath).stem, "-ngl", "99", "--host", host, "--port", str(b.port),
+    tokens += ["-m", model_arg, "--alias", Path(gpath).stem, "-ngl", "99", "--host", host, "--port", str(listen),
                "-c", str(b.ctx), "--flash-attn", "on", "--metrics"]
     if not b.prefix_cache:
         tokens += ["--no-cache-prompt"]  # llama-server caches prompts by default
