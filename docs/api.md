@@ -20,7 +20,7 @@ points, not implementation:
 | `scan.py` | disk scan, artifact detection/quant pinning, context resolution |
 | `hardware.py` | GPU preflight (device list, per-kind blockers, busy attribution), power/VRAM probes |
 | `launch_errors.py` | why a launch failed: one `LaunchFailure` per cause (code, title, message, next steps). Docker, port and GPU checks, engine-log classification, load-timeout wording, image-pull progress. `cli.py` and `web/index.html` render its fields and classify nothing themselves |
-| `images.py` | engine-image facts: the compressed size from the registry manifest (anonymous token, linux/amd64 layers, cached per image), the estimate unpacked, the free space of the store that would receive it (`docker info --format {{.DockerRootDir}}` on that socket), and whether the same digest already sits in the main Docker store (an image the isolated daemon can copy instead of downloading) |
+| `images.py` | engine-image facts: the compressed size from the registry manifest (anonymous token, linux/amd64 layers, cached per image, a hung or failed probe remembered too), the estimate unpacked, the free space of the store that would receive it (`docker info --format {{.DockerRootDir}}` on that socket), whether the same digest already sits in the main Docker store (an image the isolated daemon can copy instead of downloading), and the content identity of a copy (`RootFS.Layers` + config) plus the `b70-local/…` tag it is given |
 | `downloads.py` | Hugging Face download plan / confirm / cancel / worker |
 | `builders/` | launch command construction: `common.py`, `ovms.py`, `vllm.py`, `llamacpp.py`, `exl3.py`, `strata.py` |
 | `runtime.py` | server state machine, launch/stop/adopt, snapshots, preflight entry point |
@@ -125,8 +125,14 @@ or an exact log line shows it: `oom` (`memory` is `gpu`, `system` or `unknown`),
 `engine_exited` (`engine_stopped` once the engine had been serving) with the tail and
 `b70 logs <id>`. An engine image that is not in Docker is never downloaded unasked:
 without `pull: true` the launch answers `409` with code `image_not_pulled` (the image,
-the registry, the `--pull` command) before anything starts; the isolated EXL3
-dockerd is checked inside the launch and ends the entry with the same code. The
+the registry, the `--pull` command) before anything starts. That pre-check also
+runs for the isolated EXL3 daemon, which has a store of its own: its socket is
+asked whenever it answers, so the app's confirm and the CLI's question appear
+before anything starts. Before its first launch that dockerd is not running, so
+the check cannot answer — the entry then ends with the same `image_not_pulled`
+body, and both clients ask the same question from it (the CLI relaunches with
+`pull: true`, the app relaunches with the `cfg` it had just sent plus
+`pull: true`). The
 message carries the measured numbers — `compressed_bytes` and `unpacked_bytes`
 (the second an estimate, about four times the compressed size) plus `free_bytes`,
 `after_bytes`, `floor_bytes` and `store` for the disk that would receive it —
@@ -140,6 +146,22 @@ load`) instead of downloaded, and the entry's `pull` block shows
 progress. A pull or copy whose estimate would leave the store under 10 GiB or
 under 10% of the disk free is refused with code `disk_low` (the estimate, the
 free space and the shortfall) unless the request sets `pull_anyway: true`.
+
+A copy is proved before anything runs under it, because `docker save | docker
+load` keeps neither the digest nor the image id: the address in the main store
+is the registry's manifest digest, the copy on the classic store is identified
+by its config digest, so equal ids prove nothing. `images.identity()` reads
+`RootFS.Layers` (the diff ID of every layer) and the image config from both
+daemons; a copy that does not match is removed (`docker image rm`) and the
+entry ends with code `image_copy_failed` (message, `socket`, `detail`) — never
+with a silent download, since a download is a different yes. A copy that does
+match is tagged `b70-local/<repo-basename>:<digest hex prefix>`
+(`images.local_tag`; Docker cannot tag by digest), and from then on the launch
+that daemon runs uses that tag whenever the pinned reference itself is absent:
+`docker run repo:tag@sha256:…` against a store that only holds the copy would
+make Docker download the whole image again, on every launch. A main store that
+will not export the image (a pruned layer, a busy daemon) also ends in
+`image_copy_failed`, whose next steps offer `--pull` explicitly.
 With `pull: true`, while the image is fetched the entry is `starting` with
 `phase` `pulling image` and `pull: {image, label, note, pct, layers_done,
 layers_total, detail, started, finished, free_gb, mode, source}` — `pct` is

@@ -47,6 +47,7 @@ TITLES = {
     "sudo_required": "EXL3 needs passwordless sudo",
     "exl3_stack": "The EXL3 Docker daemon did not start",
     "image_missing": "The engine image is not on this computer",
+    "image_copy_failed": "The engine image could not be copied",
     "image_not_pulled": "The engine image is not downloaded yet",
     "image_not_found": "The engine image is not on the registry",
     "image_auth": "The registry refused the image download",
@@ -257,9 +258,11 @@ def image_not_pulled(image, model_id, engine, path=None, facts=None, target_sock
                  f"{image} | docker -H unix://{target_sock or '<socket>'} load`.",
                  "In the app: press Download image and launch."]
     else:
-        message = (f"{label} is not on this computer. Launching needs it first: a one-time "
-                   f"download of several GB from {image_registry(image)}, the exact pinned "
-                   "version.")
+        compressed = (facts or {}).get("compressed_bytes")
+        size_text = (f"a one-time {human_bytes(compressed)} download" if compressed
+                     else "a one-time download of unknown size")
+        message = (f"{label} is not on this computer. Launching needs it first: {size_text} "
+                   f"from {image_registry(image)}, the exact pinned version.")
         steps = [f"Download it and launch: {cmd}" if cmd else "Launch again with `--pull`.",
                  "In the app: press Download image and launch."]
     message = " ".join([message] + pull_cost(facts) + ["Nothing was downloaded."])
@@ -267,6 +270,38 @@ def image_not_pulled(image, model_id, engine, path=None, facts=None, target_sock
     details.update({k: v for k, v in (facts or {}).items() if v is not None})
     details["disk_ok"] = (facts or {}).get("ok")
     return LaunchFailure("image_not_pulled", message, steps, **details)
+
+
+def image_copy_failed(image, sock="", detail="", unverified=False, model_id="", engine="",
+                      path=None):
+    """A copy out of the main Docker store did not happen, or could not be
+    proved to be the same image. The launch stops there.
+
+    A download is a different yes from the copy the user agreed to: it is
+    offered in the next steps, never taken here. The copy that could not be
+    proved is removed from the receiving store, so nothing half-verified is
+    left behind for a later launch to run."""
+    label = short_image(image)
+    cmd = launch_cmd(model_id, engine, "--pull", path=path)
+    target = f"unix://{sock}" if sock else "the Docker daemon"
+    if unverified:
+        message = (f"{label} was copied into the isolated daemon's store, but the copy is not "
+                   f"the pinned image ({detail or 'its content does not match'}). The copy was "
+                   "removed; nothing was downloaded and nothing was left behind.")
+        steps = [f"Download it instead (a download, not a copy): {cmd}" if cmd
+                 else "Download it instead: launch again with `--pull`.",
+                 f"Or copy it by hand: `docker save {image} | docker -H {target} load`.",
+                 "Check Docker: `docker info`."]
+    else:
+        message = (f"{label} could not be copied out of your main Docker store: Docker would not "
+                   f"export it" + (f" ({detail})" if detail else "") + ". Nothing was downloaded "
+                   "and nothing was started.")
+        steps = [f"Download it instead (a download, not a copy): {cmd}" if cmd
+                 else "Download it instead: launch again with `--pull`.",
+                 f"Or copy it by hand: `docker save {image} | docker -H {target} load`.",
+                 "Check Docker: `docker info`."]
+    return LaunchFailure("image_copy_failed", message, steps, image=image, socket=sock,
+                         unverified=bool(unverified), detail=detail)
 
 
 def disk_low(image, facts, model_id="", engine="", path=None, target_sock="",

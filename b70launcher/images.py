@@ -25,6 +25,7 @@ is asked in a background thread and only waited for ``PROBE_WAIT_S`` seconds,
 so a request thread is never parked on the internet; results are cached per
 image for ``SIZE_TTL_S``.
 """
+import hashlib
 import json
 import re
 import shutil
@@ -56,8 +57,8 @@ SIZE_TTL_S = 6 * 3600        # a digest's size never changes
 FAIL_TTL_S = 300             # ask again in five minutes after a failed probe
 USER_AGENT = "b70-launcher"
 
-_SIZE_CACHE = {}             # image reference -> (epoch, {"compressed_bytes", …} | None)
-_PENDING = {}                # image reference -> the probe thread
+_SIZE_CACHE = {}             # image reference -> (epoch, {"compressed_bytes", …} | None, ttl)
+_PENDING = {}                # image reference -> (the probe thread, when it started)
 _LOCK = threading.Lock()
 
 
@@ -69,7 +70,11 @@ def split_reference(image):
     Docker Hub's implied host is registry-1.docker.io and its single-name
     repositories live under ``library/``. The reference is the digest when the
     image pins one — the registry serves the same manifest for it and a digest
-    can never be re-pointed at a different build."""
+    can never be re-pointed at a different build.
+
+    A manifest reference is a tag *or* a digest, never both: the distribution
+    API has no route for ``tag@sha256:…`` (it encodes to ``tag%40sha256:…``),
+    so a pinned image is asked for by its digest alone."""
     text = str(image or "").strip()
     if not text:
         raise ValueError("empty image reference")
@@ -86,7 +91,7 @@ def split_reference(image):
             repo = "library/" + repo
     if not repo:
         raise ValueError(f"not an image reference: {image!r}")
-    return host, repo, (f"{tag}@{digest}" if tag and digest else digest or tag or "latest")
+    return host, repo, (digest or tag or "latest")
 
 
 def scheme(host):
@@ -216,6 +221,7 @@ def size(image, wait=None):
     if not key:
         return None
     wait = PROBE_WAIT_S if wait is None else max(0.0, float(wait))
+    thread = None
     with _LOCK:
         hit = _SIZE_CACHE.get(key)
         if hit and time.time() - hit[0] < hit[2]:
@@ -224,14 +230,28 @@ def size(image, wait=None):
             stale = dict(hit[1]) if hit[1] else None
         else:
             stale = None
-        thread = _PENDING.get(key)
-        if thread is None and wait > 0:
-            thread = threading.Thread(target=_probe, args=(key,), daemon=True,
-                                      name=f"image-size-{key[:24]}")
-            _PENDING[key] = thread
-            thread.start()
-    if thread is not None and wait > 0:
+        pending = _PENDING.get(key)
+        if pending is None:
+            if wait > 0:
+                thread = threading.Thread(target=_probe, args=(key,), daemon=True,
+                                          name=f"image-size-{key[:24]}")
+                _PENDING[key] = (thread, time.time())
+                thread.start()
+        else:
+            running, started = pending
+            # A probe that is still hanging has already had its budget: waiting
+            # on it again parks every later request for the same 3.5 s.
+            if time.time() - started < wait:
+                thread = running
+    if thread is not None:
         thread.join(wait)
+        if thread.is_alive():
+            # a registry that hangs is a failure too: do not make the next
+            # requests pay for the same wait, and let a late answer win
+            with _LOCK:
+                if key not in _SIZE_CACHE or not _SIZE_CACHE[key][1]:
+                    _SIZE_CACHE[key] = (time.time(), None, FAIL_TTL_S)
+            return stale
     with _LOCK:
         hit = _SIZE_CACHE.get(key)
     if hit and hit[1]:
@@ -350,6 +370,104 @@ def copy_source(image, target_sock, main_sock="", timeout=15):
     if not found:
         return None
     return {"socket": main_sock, "id": found.get("id"), "size_bytes": found.get("size_bytes")}
+
+
+# ---------------------------------------------------------------- a verified copy
+
+LOCAL_TAG_NAMESPACE = "b70-local"   # a copy lives under this namespace, never a registry's
+LOCAL_TAG_HEX = 16                  # digest characters kept in the tag
+
+LOADED_ID_RE = re.compile(r"Loaded image ID:\s*(sha256:[0-9a-fA-F]+)", re.I)
+LOADED_NAME_RE = re.compile(r"Loaded image:\s*(\S+)", re.I)
+
+
+def local_tag(image):
+    """The launcher-local tag a verified copy is given on the daemon that
+    received it: ``b70-local/<repo-basename>:<digest hex>``.
+
+    ``docker save | docker load`` loses the pinned digest — the copy comes back
+    under a different image id with no repo digests — and Docker cannot tag by
+    digest, so the tag is derived from the digest instead of carrying it. None
+    when the reference pins no digest: there is nothing to derive it from, and
+    a made-up name could collide with a name a registry serves."""
+    try:
+        _host, repo, reference = split_reference(image)
+    except ValueError:
+        return None
+    hexpart = reference.split(":", 1)[1] if reference.startswith("sha256:") else ""
+    if len(hexpart) < LOCAL_TAG_HEX:
+        return None
+    return f"{LOCAL_TAG_NAMESPACE}/{repo.rsplit('/', 1)[-1]}:{hexpart[:LOCAL_TAG_HEX]}"
+
+
+def loaded_reference(text):
+    """What a `docker load` run says it loaded: the image id when it printed
+    one (``Loaded image ID: sha256:…``), else the name (``Loaded image: …``).
+
+    The id is the handle that can be inspected afterwards: the pinned digest
+    does not survive the round trip."""
+    text = str(text or "")
+    found = LOADED_ID_RE.search(text)
+    if found:
+        return found.group(1)
+    found = LOADED_NAME_RE.search(text)
+    return found.group(1) if found else None
+
+
+def identity(image, sock="", timeout=20):
+    """What the image *is*, according to that daemon: the image config and the
+    diff ID of every layer.
+
+    That is the only honest way to compare two stores. The image ids differ by
+    construction — the main (containerd) store reports the manifest digest, a
+    loaded classic-store copy reports its config digest — so equal ids prove
+    nothing and unequal ids prove nothing either."""
+    try:
+        result = subprocess.run(_docker_cmd(sock) + ["image", "inspect", "--format", "{{json .}}",
+                                                     str(image)],
+                                capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    try:
+        doc = json.loads(result.stdout or "null")
+    except ValueError:
+        return None
+    if isinstance(doc, list):
+        doc = doc[0] if doc else None
+    if not isinstance(doc, dict):
+        return None
+    layers = list(((doc.get("RootFS") or {}).get("Layers")) or [])
+    if not layers:
+        return None
+    config = doc.get("Config") or {}
+    blob = json.dumps({"layers": layers, "config": config}, sort_keys=True, default=str)
+    size = doc.get("Size")
+    return {"id": doc.get("Id"), "layers": layers, "config": config,
+            "size": size if isinstance(size, int) and not isinstance(size, bool) else None,
+            "key": hashlib.sha256(blob.encode()).hexdigest()}
+
+
+def tag(source, name, sock="", timeout=30):
+    """Tag ``source`` (an image id, or a reference) as ``name`` on that daemon."""
+    try:
+        result = subprocess.run(_docker_cmd(sock) + ["tag", str(source), str(name)],
+                                capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0
+
+
+def remove(image, sock="", timeout=60):
+    """Remove an image from that daemon (`docker image rm`), best effort. Used
+    to take a copy back out when its content could not be verified."""
+    try:
+        result = subprocess.run(_docker_cmd(sock) + ["image", "rm", str(image)],
+                                capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0
 
 
 # ---------------------------------------------------------------- one plan

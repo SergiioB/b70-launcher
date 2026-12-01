@@ -14,6 +14,7 @@ import urllib.request
 from pathlib import Path
 
 from . import catalog, hardware, images, launch_errors, paths
+from .builders import common
 from .builders.common import rid_for
 from .locks import LOCK, STATE_LOCK
 
@@ -499,15 +500,44 @@ def _pull_image(entry, image, facts=None):
     return True
 
 
+def _drain(stream, sink, log=None):
+    """Read ``stream`` line by line into ``sink`` in a thread (and into ``log``
+    when one is given), so neither side of a pipe can block the copy."""
+    def run():
+        try:
+            for line in iter(stream.readline, b""):
+                text = line.decode("utf-8", "replace").rstrip()
+                if text:
+                    sink.append(text)
+                    if log is not None:
+                        log.write((text[:400] + "\n").encode())
+                        log.flush()
+        except (OSError, ValueError):
+            pass
+    thread = threading.Thread(target=run, daemon=True, name="image-copy-drain")
+    thread.start()
+    return thread
+
+
 def _copy_image(entry, image, src_sock, free_gb=None):
     """Copy the image out of the main Docker store into this daemon's own
     store (``docker save | docker load``), with the progress a pull shows.
 
     Nothing is downloaded: the bytes come from the image the main daemon
-    already holds. When the main store will not hand it over, the launch falls
-    back to a download instead of failing."""
+    already holds. ``save | load`` does not keep the pinned digest — the copy
+    comes back under a *different* image id and with no repo digests — so it is
+    proved by content instead: the image config and the diff ID of every layer,
+    read from both daemons, must match; then the copy is tagged with a
+    launcher-local name derived from the digest.
+
+    A copy that cannot be made (the main store will not export it) or cannot be
+    proved stops the launch, and the copy is taken back out. Falling back to a
+    download would be a different yes: it is offered in the message, never
+    taken."""
     sock = entry["docker_sock"]
-    size = (images.has_image(image, src_sock) or {}).get("size_bytes")
+    source = images.identity(image, src_sock)      # what the bytes are, from the store that has them
+    local_tag = images.local_tag(image)
+    size = (source or {}).get("size")
     with LOCK:
         if entry["status"] != "starting":
             return False
@@ -521,7 +551,8 @@ def _copy_image(entry, image, src_sock, free_gb=None):
     done = 0
     save = load = None
     src_rc = rc = None
-    worked = []
+    save_err, load_out = [], []
+    broken = False
     with open(entry["log"], "ab") as log:
         log.write((f"Copying engine image {image} from the main Docker store "
                    f"(docker save | docker -H unix://{sock} load): no download.\n").encode())
@@ -531,12 +562,13 @@ def _copy_image(entry, image, src_sock, free_gb=None):
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                     start_new_session=True)
             load = subprocess.Popen(docker_cmd(sock) + ["load"], stdin=subprocess.PIPE,
-                                    stdout=log, stderr=subprocess.STDOUT,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     start_new_session=True)
         except OSError as exc:
             raise _spawn_failure(exc, ["docker"]) from exc
         with LOCK:
             entry["_pull"] = {"proc": load, "src": save}
+        readers = [_drain(save.stderr, save_err, log), _drain(load.stdout, load_out, log)]
         try:
             last = 0.0
 
@@ -556,27 +588,31 @@ def _copy_image(entry, image, src_sock, free_gb=None):
             # 1 MiB chunks: `save` streams a tar, so counting bytes gives an
             # honest percentage against Docker's own size for the image
             for chunk in iter(lambda: save.stdout.read1(1 << 20), b""):
-                load.stdin.write(chunk)
+                try:
+                    load.stdin.write(chunk)
+                except (BrokenPipeError, ValueError):
+                    # `load` is gone (a full disk is the usual cause): its own
+                    # error says why, and it is read below
+                    broken = True
+                    break
                 done += len(chunk)
                 publish()
-            load.stdin.close()
+            try:
+                load.stdin.close()
+            except (BrokenPipeError, OSError):
+                broken = True
             src_rc = save.wait()
             rc = load.wait()
+            for reader in readers:
+                reader.join(10)
             publish(force=True)
         finally:
             for proc in (load, save):
                 if proc is not None and proc.poll() is None:
                     os.killpg(proc.pid, signal.SIGKILL)
                     proc.wait()
-            if save is not None and save.stderr is not None:
-                try:
-                    text = save.stderr.read() or b""
-                except (OSError, ValueError):
-                    text = b""
-                worked = [line for line in text.decode("utf-8", "replace").splitlines()
-                          if line.strip()][-20:]
             for stream in (save.stdout if save else None, save.stderr if save else None,
-                           load.stdin if load else None):
+                           load.stdin if load else None, load.stdout if load else None):
                 if stream is not None and not stream.closed:
                     try:
                         stream.close()
@@ -585,32 +621,64 @@ def _copy_image(entry, image, src_sock, free_gb=None):
             with LOCK:
                 entry.pop("_pull", None)
                 if entry.get("pull") and entry["pull"].get("finished") is None:
-                    entry["pull"].update(finished=time.time(), detail="image copied")
+                    finished = "image copied" if entry["status"] == "starting" else "copy stopped"
+                    entry["pull"].update(finished=time.time(), detail=finished)
                 if entry["status"] == "starting":
                     entry["phase"] = "starting process"
     with LOCK:
         stopped = entry["status"] != "starting"
     if stopped:
         return False
-    if src_rc:
-        # the main store would not hand it over (a pruned layer, a busy daemon):
-        # download it instead of failing the launch over it
-        with open(entry["log"], "ab") as log:
-            log.write(("The main Docker store could not export the image"
-                       + (f" ({worked[-1][:200]})" if worked else "")
-                       + "; downloading it instead.\n").encode())
-        _pull_image(entry, image)
-        return True
-    if rc:
-        text = "\n".join(worked)
+    if rc or broken:
+        # load's own words, not save's: a full disk makes load exit first and
+        # save only reports the broken pipe it caused
+        text = "\n".join(load_out[-40:] or save_err[-20:])
         raise launch_errors.classify_docker(text, image=image) or \
             LaunchFailure("docker_error",
                           f"Docker could not load the copied engine image "
                           f"{launch_errors.short_image(image)}.",
                           [f"Run it by hand to see the full error: `docker save {image} | "
                            f"docker -H unix://{sock} load`.", "Check Docker: `docker info`."],
-                          image=image, exitcode=rc, log_tail=launch_errors.log_tail(text))
+                          image=image, exitcode=rc,
+                          log_tail=launch_errors.log_tail(text))
+    if src_rc:
+        raise launch_errors.image_copy_failed(
+            image, sock=sock, detail=_last_line(save_err),
+            model_id=entry.get("model_id") or "", engine=entry.get("engine") or "")
+    loaded = images.loaded_reference("\n".join(load_out)) or (source or {}).get("id")
+    got = images.identity(loaded, sock) if loaded else None
+    if not source or not got or got["key"] != source["key"]:
+        if loaded:
+            images.remove(loaded, sock)
+        raise launch_errors.image_copy_failed(
+            image, sock=sock, unverified=True,
+            detail=(f"the copy has {len((got or {}).get('layers') or [])} layers, the pinned "
+                    f"image has {len((source or {}).get('layers') or [])}"
+                    if got and source else "the copy could not be read back"),
+            model_id=entry.get("model_id") or "", engine=entry.get("engine") or "")
+    if local_tag and not images.tag(loaded, local_tag, sock):
+        images.remove(loaded, sock)
+        raise launch_errors.image_copy_failed(
+            image, sock=sock, unverified=True,
+            detail=f"the copy could not be tagged {local_tag}",
+            model_id=entry.get("model_id") or "", engine=entry.get("engine") or "")
+    entry["_image_local"] = local_tag or ""
+    with open(entry["log"], "ab") as log:
+        log.write((f"The copy is the same image as {launch_errors.short_image(image)}: "
+                   f"{len(got['layers'])} layers with the same diff IDs and the same config"
+                   + (f"; tagged {local_tag} on this daemon (a copy keeps no digest)."
+                      if local_tag else ".")
+                   + "\n").encode())
     return True
+
+
+def _last_line(lines):
+    """The last non-empty line of a captured stderr, trimmed for a sentence."""
+    for line in reversed(list(lines or [])):
+        text = str(line).strip()
+        if text:
+            return text[:200]
+    return ""
 
 
 def _spawn_failure(exc, argv):
@@ -650,9 +718,27 @@ def _text(value):
     return value if isinstance(value, str) else ""
 
 
+def _local_copy(built, sock):
+    """The launcher-local tag a verified copy left on this daemon, or None.
+
+    A copy keeps no digest, so the digest-pinned reference is absent from the
+    store that holds it; the tag derived from the digest is what names those
+    bytes there (see ``images.local_tag``)."""
+    if built.get("image_hint"):      # built on this computer (Strata): never a copy
+        return None
+    if not sock:                    # a copy only ever lands on a second daemon
+        return None
+    tag = images.local_tag(built.get("effective_binary") or "")
+    if not tag:
+        return None
+    return tag if images.has_image(tag, sock) else None
+
+
 def image_present(built, sock=None):
-    """True when the build's engine image is in Docker; raises the Docker
-    failure when Docker itself cannot answer."""
+    """True when the build's engine image is usable on that daemon: the pinned
+    reference itself, or the launcher-local tag of a verified copy (see
+    :func:`_local_copy`). Raises the Docker failure when Docker itself cannot
+    answer."""
     image = built.get("effective_binary")
     sock = built.get("docker_sock", "") if sock is None else sock
     try:
@@ -675,7 +761,50 @@ def image_present(built, sock=None):
         docker = launch_errors.classify_docker(stderr, image=image)
         if docker is not None:
             raise docker
+    local = _local_copy(built, sock)
+    if local:
+        built["_image_local"] = local
+        return True
     return False
+
+
+def _localize_image(entry, built):
+    """Point the launch at the launcher-local tag of a verified copy when the
+    pinned reference itself is not on this daemon.
+
+    ``docker run repo:tag@sha256:…`` against a store that only holds the copy
+    finds nothing and pulls the image — an unconsented download of up to 32 GB,
+    on every launch. The tag is derived from the pinned digest and its content
+    was proved when it was made, so it names the same bytes."""
+    image = built.get("effective_binary") or ""
+    tag = built.pop("_image_local", "") or entry.get("_image_local") or ""
+    if not image or not tag:
+        return image
+    built["tokens"] = [tag if token == image else token for token in built.get("tokens") or []]
+    built["cmd"] = common.pretty(built["tokens"])
+    entry["_image_local"] = tag
+    with open(entry["log"], "ab") as log:
+        log.write((f"The pinned reference is not in this daemon's store; launching the verified "
+                   f"copy under its local tag {tag} (same layers and config).\n").encode())
+    return tag
+
+
+def image_gate(built, model_id="", engine="", path=None):
+    """The consent question for an image that is not on this computer, with
+    the numbers a yes commits to — the same body the launch itself raises.
+
+    Used before the launch when the target daemon answers (see
+    ``http_api._launch``) so a container launch asks its question up front; an
+    isolated daemon that is not up yet answers it from the launch instead."""
+    image = built.get("effective_binary")
+    sock = built.get("docker_sock") or ""
+    copy = images.copy_source(image, sock)
+    copy_from = copy["socket"] if copy else None
+    facts = image_facts(image, sock, copy_from, local_size=(copy or {}).get("size_bytes"))
+    label = (f"the isolated daemon's own image store ({facts.get('store')})"
+             if copy_from is not None and (facts or {}).get("store") else "")
+    return launch_errors.image_not_pulled(image, model_id, engine, path=path, facts=facts,
+                                         target_sock=sock, store_label=label)
 
 
 def _ensure_image(entry, built):
@@ -703,11 +832,7 @@ def _ensure_image(entry, built):
     copy_from = copy["socket"] if copy else None
     facts = image_facts(image, sock, copy_from, local_size=(copy or {}).get("size_bytes"))
     if not cfg.get("pull"):
-        label = (f"the isolated daemon's own image store ({facts.get('store')})"
-                 if copy_from is not None and (facts or {}).get("store") else "")
-        raise launch_errors.image_not_pulled(
-            image, model_id, engine, path=cfg.get("custom_path"), facts=facts,
-            target_sock=sock, store_label=label)
+        raise image_gate(built, model_id, engine, path=cfg.get("custom_path"))
     if facts and facts.get("known") and not facts.get("ok") and not cfg.get("pull_anyway"):
         # never fill the disk other containers live on without saying so first
         raise launch_errors.disk_low(image, facts, model_id=model_id, engine=engine,
@@ -740,6 +865,7 @@ def _start(entry, built):
                 with open(entry["log"], "ab") as log:
                     log.write(b"Launch stopped before the engine started.\n")
                 return
+            _localize_image(entry, built)
         env = dict(os.environ)
         env.update(built.get("env") or {})
         with LOCK:

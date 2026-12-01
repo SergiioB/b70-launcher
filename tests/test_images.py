@@ -23,6 +23,9 @@ demands a bearer token exactly like ghcr.io; disk usage is mocked.
 
 Run:  cd b70-launcher && python3 -m unittest discover -s tests -v
 """
+import argparse
+import contextlib
+import io
 import json
 import os
 import signal
@@ -39,7 +42,8 @@ try:
 except ImportError:
     from tests import support_env
 
-from b70launcher import builders, catalog, images, launch_errors as le, runtime
+import cli
+from b70launcher import builders, catalog, http_api, images, launch_errors as le, runtime
 
 TMP = support_env.TMPROOT
 LauncherStateCase = support_env.LauncherStateCase
@@ -68,10 +72,19 @@ class _RegistryHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         srv = self.server
         srv.requests.append((self.path, self.headers.get("Authorization")))
+        if srv.hang:
+            time.sleep(srv.hang)
         if self.path.startswith("/token"):
             self._json(200, {"token": "anon-token"})
             return
         if not self.path.startswith("/v2/"):
+            self.send_error(404)
+            return
+        # The distribution API serves a manifest by tag OR by digest, never by
+        # both: `tag@sha256:…` is not a route (it encodes to `tag%40sha256:…`).
+        # A real registry answers 404 for it, so this one does too.
+        if "@" in self.path or "%40" in self.path.lower():
+            srv.grammar_violations.append(self.path)
             self.send_error(404)
             return
         if not self.headers.get("Authorization"):
@@ -110,7 +123,9 @@ class Registry(ThreadingHTTPServer):
         self.layers = list(LAYER_SIZES)
         self.index = True
         self.index_served = False
+        self.hang = 0.0
         self.requests = []
+        self.grammar_violations = []
 
     def start(self):
         self._thread = threading.Thread(target=self.serve_forever, daemon=True)
@@ -124,8 +139,13 @@ class Registry(ThreadingHTTPServer):
 
 # The Docker client as far as the launcher is concerned. Every call is
 # recorded as "<socket|main> <command> …"; the answers come from the env.
-FAKE_DOCKER = r'''#!{python}
-import os, sys
+FAKE_DOCKER = r"""#!{python}
+# The Docker client as far as the launcher is concerned. Every call is recorded
+# as "<socket|main> <command> …" and each daemon keeps its own little image
+# store in a JSON file, so "the same image is in the main store but not in the
+# isolated one" is a state, not a mock knob.
+import json, os, sys, time
+
 args = sys.argv[1:]
 sock = ""
 if args[:1] == ["-H"]:
@@ -133,46 +153,197 @@ if args[:1] == ["-H"]:
 cmd = args[0] if args else ""
 with open(os.environ["FAKE_CALLS"], "a") as log:
     log.write((sock or "main") + " " + " ".join(args) + "\n")
+
+DOWN = [part.strip() for part in os.environ.get("FAKE_DOWN_SOCKS", "").split(",") if part.strip()]
+if sock and sock in DOWN:
+    # the isolated dockerd is not up (it only runs during a launch)
+    sys.stderr.write("Cannot connect to the Docker daemon at unix://" + sock
+                     + ". Is the docker daemon running?\n")
+    sys.exit(1)
+
+STATE = os.environ["FAKE_STATE"]
+try:
+    with open(STATE) as stream:
+        state = json.load(stream)
+except Exception:
+    state = {}
+dae = state.setdefault(sock or "main", {})
+
+# The content identity: what both daemons must agree on after a copy. The ids
+# they show never agree: a containerd-store image reports the manifest digest
+# as its id, a classic-store copy reports its config digest.
+LAYERS = os.environ.get("FAKE_LAYERS") and json.loads(os.environ["FAKE_LAYERS"]) or [
+    "sha256:" + "1" * 64, "sha256:" + "2" * 64]
+CONFIG = os.environ.get("FAKE_CONFIG") and json.loads(os.environ["FAKE_CONFIG"]) or {
+    "Env": ["PATH=/usr/local/bin"], "Cmd": ["/srv/engine", "--serve"], "WorkingDir": "/srv"}
+MAIN_ID = os.environ.get("FAKE_ID", "sha256:" + "0" * 64)
+LOADED_ID = os.environ.get("FAKE_LOADED_ID", "sha256:" + "f" * 64)
+REF = os.environ.get("FAKE_REF", "")
+SIZE = int(os.environ.get("FAKE_SIZE", "1024"))
+TAG_PREFIX = "b70-local/"
+
+
+def env(name, default=""):
+    return os.environ.get(name, default)
+
+
+if not dae.get("seeded"):
+    dae.update(seeded=True, images={}, tags={}, removed=[])
+    present = env("FAKE_ISOLATED_IMAGE" if sock else "FAKE_IMAGE") == "1"
+    if present:
+        dae["images"][MAIN_ID] = {"layers": list(LAYERS), "config": dict(CONFIG), "size": SIZE}
+        if REF:
+            dae["tags"][REF] = MAIN_ID
+    if sock and env("FAKE_LOCAL_TAG") == "1":
+        # what a verified copy left behind: the launcher-local tag, no digest
+        dae["images"][LOADED_ID] = {"layers": list(LAYERS), "config": dict(CONFIG), "size": SIZE}
+        if env("FAKE_LOCAL_TAG_NAME") and REF:
+            dae["tags"][env("FAKE_LOCAL_TAG_NAME")] = LOADED_ID
+
+
+def resolve(ref):
+    if ref in dae["tags"]:
+        return dae["tags"][ref]
+    if ref in dae["images"]:
+        return ref
+    return None
+
+
+def finish(rc=0):
+    with open(STATE, "w") as stream:
+        json.dump(state, stream)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    sys.exit(rc)
+
+
 def say(text):
-    sys.stdout.write(text); sys.stdout.flush()
+    sys.stdout.write(text)
+    sys.stdout.flush()
+
+
+def fail(text, rc=1):
+    sys.stderr.write(text + "\n")
+    finish(rc)
+
+
 if cmd == "info":
-    root = os.environ.get("FAKE_ROOT")
+    root = env("FAKE_ROOT")
     if sock or not root:
-        sys.exit(1)
-    print(root); sys.exit(0)
+        finish(1)
+    say(root + "\n")
+    finish(0)
+
 if cmd == "image":
-    present = os.environ.get("FAKE_ISOLATED_IMAGE" if sock else "FAKE_IMAGE") == "1"
-    if not present:
-        sys.stderr.write("Error response from daemon: No such image\n"); sys.exit(1)
-    print(os.environ.get("FAKE_ID", "sha256:" + "a" * 64), os.environ.get("FAKE_SIZE", "1024")); sys.exit(0)
+    sub = args[1] if len(args) > 1 else ""
+    if sub == "inspect":
+        rest = args[2:]
+        fmt = "{{.Id}}"
+        if rest[:1] == ["--format"]:
+            fmt, rest = rest[1], rest[2:]
+        ref = rest[0] if rest else ""
+        found = resolve(ref)
+        if found is None:
+            fail("Error: No such image: " + ref)
+        ident = dae["images"][found]
+        if "json" in fmt:
+            say(json.dumps({"Id": found, "RepoTags": [n for n, i in dae["tags"].items() if i == found],
+                            "Size": ident["size"],
+                            "RootFS": {"Type": "layers", "Layers": ident["layers"]},
+                            "Config": ident["config"]}) + "\n")
+        elif "{{.Size}}" in fmt:
+            say(found + " " + str(ident["size"]) + "\n")
+        else:
+            say(found + "\n")
+        finish(0)
+    if sub == "rm":
+        ref = args[2] if len(args) > 2 else ""
+        found = resolve(ref)
+        if found is None:
+            fail("Error: No such image: " + ref)
+        dae["removed"].append(found)
+        dae["images"].pop(found, None)
+        for name in [n for n, i in dae["tags"].items() if i == found]:
+            dae["tags"].pop(name)
+        say("Untagged: " + ref + "\n")
+        finish(0)
+    finish(0)
+
+if cmd == "tag":
+    src, name = (args[1], args[2]) if len(args) > 2 else ("", "")
+    if env("FAKE_TAG_RC"):
+        fail("Error response from daemon: " + env("FAKE_TAG_ERR", "no such image"), int(env("FAKE_TAG_RC")))
+    found = resolve(src)
+    if found is None:
+        fail("Error response from daemon: No such image: " + src)
+    dae["tags"][name] = found
+    finish(0)
+
 if cmd == "save":
-    if os.environ.get("FAKE_SAVE_RC"):
-        sys.stderr.write("Error response from daemon: layer does not exist\n")
-        sys.exit(int(os.environ["FAKE_SAVE_RC"]))
-    sys.stdout.buffer.write(b"x" * int(os.environ.get("FAKE_SAVE_BYTES", "4096")))
-    sys.stdout.flush(); sys.exit(0)
+    ref = args[1] if len(args) > 1 else ""
+    if env("FAKE_SAVE_RC"):
+        fail(env("FAKE_SAVE_ERR", "Error response from daemon: layer does not exist"), int(env("FAKE_SAVE_RC")))
+    if resolve(ref) is None:
+        fail("Error response from daemon: No such image: " + ref)
+    chunks = int(env("FAKE_SAVE_CHUNKS", "0"))
+    pause = float(env("FAKE_SAVE_SLEEP", "0"))
+    if chunks:
+        for _ in range(chunks):
+            sys.stdout.buffer.write(b"x" * int(env("FAKE_SAVE_CHUNK_BYTES", str(1 << 20))))
+            sys.stdout.buffer.flush()
+            time.sleep(pause)
+    else:
+        sys.stdout.buffer.write(b"x" * int(env("FAKE_SAVE_BYTES", "4096")))
+        sys.stdout.buffer.flush()
+    finish(0)
+
 if cmd == "load":
+    if env("FAKE_LOAD_RC"):
+        # a full disk: load exits early, which is what the save side sees as a
+        # broken pipe — the cause is only in load's own words
+        try:
+            sys.stdin.buffer.read1(256)
+        except Exception:
+            pass
+        fail(env("FAKE_LOAD_ERR", "Error response from daemon: write /data/sata2/docker/x: no space left on device"),
+             int(env("FAKE_LOAD_RC")))
     sys.stdin.buffer.read()
-    say("Loaded image: " + os.environ.get("FAKE_NAME", "engine") + "\n"); sys.exit(0)
+    layers = json.loads(env("FAKE_LOAD_LAYERS")) if env("FAKE_LOAD_LAYERS") else list(LAYERS)
+    config = json.loads(env("FAKE_LOAD_CONFIG")) if env("FAKE_LOAD_CONFIG") else dict(CONFIG)
+    dae["images"][LOADED_ID] = {"layers": layers, "config": config, "size": SIZE}
+    # nothing else: `save | load` keeps no digest and no repository tag, so the
+    # pinned reference the main store knew is NOT in this daemon afterwards
+    if env("FAKE_LOAD_SILENT") != "1":
+        say("Loaded image ID: " + LOADED_ID + "\n")
+    finish(0)
+
 if cmd == "pull":
-    say("aaa111bbb222: Pull complete\nStatus: Downloaded newer image\n"); sys.exit(0)
+    if env("FAKE_PULL_RC"):
+        fail("Error response from daemon: " + env("FAKE_PULL_ERR", "unknown"), int(env("FAKE_PULL_RC")))
+    say("aaa111bbb222: Pull complete\nStatus: Downloaded newer image\n")
+    finish(0)
+
 if cmd == "run":
-    say("ENGINE STARTED\n"); sys.exit(7)
-sys.exit(0)
-'''
+    say("ENGINE STARTED\n")
+    finish(7)
+
+finish(0)
+"""
 
 
 class _Docker:
     """A fake `docker` on PATH in a fresh temp dir; `.calls` lists every call."""
 
-    def __init__(self, **env):
+    def __init__(self, ref="", **env):
         self.dir = TMP / f"img-docker-{time.time_ns()}"
         self.dir.mkdir()
         self.calls = self.dir / "calls.txt"
+        self.state = self.dir / "state.json"
         script = self.dir / "docker"
-        script.write_text(FAKE_DOCKER.format(python=sys.executable))
+        script.write_text(FAKE_DOCKER.replace("{python}", sys.executable))
         script.chmod(0o755)
-        self.env = {"PATH": str(self.dir), "FAKE_CALLS": str(self.calls)}
+        self.env = {"PATH": str(self.dir), "FAKE_CALLS": str(self.calls),
+                    "FAKE_STATE": str(self.state), "FAKE_REF": ref}
         self.env.update({k: v for k, v in env.items() if v is not None})
 
     def __enter__(self):
@@ -192,6 +363,13 @@ class _Docker:
     def on(self, sock):
         return [line for line in self.called() if line.startswith((sock or "main") + " ")]
 
+    def store(self, sock=""):
+        """That daemon's little image store, as the fake docker left it."""
+        try:
+            return json.loads(self.state.read_text()).get(sock or "main") or {}
+        except (OSError, ValueError):
+            return {}
+
 
 def _wait(predicate, seconds=10):
     deadline = time.monotonic() + seconds
@@ -208,15 +386,16 @@ class TestReferenceParsing(unittest.TestCase):
 
     def test_ghcr_reference_keeps_the_pinned_digest(self):
         image = ("ghcr.io/sergiiob/exl3xpu-mixedk:20261014@sha256:" + "9" * 64)
+        # a manifest reference is a tag OR a digest: the digest wins, alone
         self.assertEqual(images.split_reference(image),
-                         ("ghcr.io", "sergiiob/exl3xpu-mixedk", "20261014@sha256:" + "9" * 64))
+                         ("ghcr.io", "sergiiob/exl3xpu-mixedk", "sha256:" + "9" * 64))
         self.assertEqual(images.scheme("ghcr.io"), "https")
         self.assertEqual(images.registry_label(image), "ghcr.io")
 
     def test_docker_hub_is_implied_and_named(self):
         self.assertEqual(images.split_reference("vllm/vllm-openai-xpu:v0.31.0@sha256:" + "a" * 64),
                          ("registry-1.docker.io", "vllm/vllm-openai-xpu",
-                          "v0.31.0@sha256:" + "a" * 64))
+                          "sha256:" + "a" * 64))
         self.assertEqual(images.split_reference("ubuntu"),
                          ("registry-1.docker.io", "library/ubuntu", "latest"))
         self.assertEqual(images.registry_label("openvino/model_server:2026.4.1"), "Docker Hub")
@@ -231,6 +410,22 @@ class TestReferenceParsing(unittest.TestCase):
         for bad in ("", "   ", None):
             with self.assertRaises(ValueError):
                 images.split_reference(bad)
+
+    def test_a_verified_copy_gets_a_local_tag_made_from_the_digest(self):
+        # Docker cannot tag by digest, and a copy keeps no digest: the name is
+        # derived from it instead, under the launcher's own namespace
+        self.assertEqual(images.local_tag("ghcr.io/sergiiob/exl3xpu-mixedk:20261014@sha256:" + "9" * 64),
+                         "b70-local/exl3xpu-mixedk:" + "9" * images.LOCAL_TAG_HEX)
+        self.assertEqual(images.local_tag("vllm/vllm-openai-xpu:v0.31.0@sha256:" + "a" * 64),
+                         "b70-local/vllm-openai-xpu:" + "a" * images.LOCAL_TAG_HEX)
+        self.assertIsNone(images.local_tag("ubuntu:24.04"))    # no digest, nothing to derive
+        self.assertIsNone(images.local_tag(""))
+
+    def test_load_reports_the_id_it_created(self):
+        self.assertEqual(images.loaded_reference("Loaded image ID: sha256:" + "f" * 64),
+                         "sha256:" + "f" * 64)
+        self.assertEqual(images.loaded_reference("Loaded image: engine:latest"), "engine:latest")
+        self.assertIsNone(images.loaded_reference(""))
 
     def test_verdict_keeps_the_larger_of_ten_gib_and_a_tenth(self):
         small = images.verdict(4 * GIB, total=50 * GIB, free=30 * GIB)
@@ -285,7 +480,7 @@ class ImageCase(LauncherStateCase):
         port = support_env.free_port()
         cfg = self._cfg(port, **cfg_extra)
         built = self._built("img-test-vllm", port, sock=sock)
-        docker = _Docker(**(docker_env or {}))
+        docker = _Docker(self.image, **(docker_env or {}))
         docker.__enter__()
         self.addCleanup(docker.__exit__, None, None, None)
         rid = runtime.launch(cfg, built)
@@ -369,6 +564,17 @@ class TestImageFacts(ImageCase):
         self.assertTrue(any(auth == "Bearer anon-token" for _path, auth in self.registry.requests))
         self.assertTrue(any(path.startswith("/token") for path, _auth in self.registry.requests))
 
+    def test_the_registry_is_asked_by_digest_alone(self):
+        """A manifest reference is a tag OR a digest. `tag@sha256:…` is not a
+        route on any registry (it encodes to `tag%40sha256:…`), and this fake
+        registry answers 404 for it exactly like the real ones."""
+        self._probe()
+        self.assertEqual(images.compressed_bytes(self.image), sum(LAYER_SIZES))
+        paths = [path for path, _auth in self.registry.requests]
+        self.assertEqual(self.registry.grammar_violations, [], "a tag and a digest were sent together")
+        self.assertTrue(any(path.endswith("/manifests/sha256:" + "b" * 64) for path in paths), paths)
+        self.assertFalse([path for path in paths if "@" in path])
+
     def test_size_is_cached_per_image(self):
         self._probe()
         self.assertEqual(images.size(self.image)["compressed_bytes"], sum(LAYER_SIZES))
@@ -384,6 +590,32 @@ class TestImageFacts(ImageCase):
             images.PROBE_WAIT_S = 0.0
         self.assertIsNone(unknown)
         self.assertIsNone(images.size("127.0.0.1:1/none/none:1", wait=0))
+
+    def test_a_registry_that_cannot_be_asked_never_says_several_gb(self):
+        unknown = le.image_not_pulled(self.image, "qwen38-27b", "exl3", facts=None)
+        self.assertIn("unknown size", unknown.message)
+        self.assertNotIn("several GB", unknown.message)
+        sized = le.image_not_pulled(self.image, "qwen38-27b", "exl3",
+                                    facts={"compressed_bytes": 4 * GIB, "unpacked_bytes": 16 * GIB})
+        self.assertIn("4.0 GiB download", sized.message)
+        self.assertIn("16.0 GiB", sized.message)
+
+    def test_a_hung_registry_is_waited_on_once_not_by_every_request(self):
+        """3.5 s on every request would make the whole app feel broken; the
+        failure is remembered like the size is."""
+        self.registry.hang = 0.6
+        started = time.monotonic()
+        self.assertIsNone(images.size(self.image, wait=0.2))
+        first = time.monotonic() - started
+        started = time.monotonic()
+        self.assertIsNone(images.size(self.image, wait=0.2))
+        second = time.monotonic() - started
+        self.assertLess(first, 0.5, "the first request did not wait for its own budget")
+        self.assertLess(second, 0.1, "a hung probe was waited on a second time")
+        with images._LOCK:
+            pending = images._PENDING.get(self.image)
+        if pending:
+            pending[0].join(15)      # let the hanging probe finish before the server stops
 
     def test_estimate_is_four_times_compressed_and_says_it_is_one(self):
         self.assertEqual(images.unpacked_estimate(4 * GIB), 16 * GIB)
@@ -470,9 +702,12 @@ class TestImageFacts(ImageCase):
 
 class TestLocalCopy(ImageCase):
     """An isolated daemon has its own store: an image in the main Docker store
-    is copied — never called "not on this computer", never downloaded again."""
+    is copied — never called "not on this computer", never downloaded again —
+    and the copy is proved before anything runs under it."""
 
     SOCK = "/run/le-images-exl3.sock"
+    COPY = {"FAKE_IMAGE": "1", "FAKE_ISOLATED_IMAGE": "0"}
+    LOCAL_TAG = "b70-local/engine:" + "b" * 16          # from the pinned digest of `self.image`
 
     def setUp(self):
         super().setUp()
@@ -480,7 +715,7 @@ class TestLocalCopy(ImageCase):
         self._disk(total=1000 * GIB, free=900 * GIB)
 
     def test_isolated_daemon_says_where_the_image_is_instead_of_denying_it(self):
-        rid, docker = self._launch({"FAKE_IMAGE": "1", "FAKE_ISOLATED_IMAGE": "0"}, sock=self.SOCK)
+        rid, docker = self._launch(self.COPY, sock=self.SOCK)
         entry = _wait(lambda: self._entry(rid).get("error_code") and self._entry(rid))
         self.assertIsNotNone(entry, "the launch never answered")
         self.assertEqual(entry["error_code"], "image_not_pulled")
@@ -491,8 +726,8 @@ class TestLocalCopy(ImageCase):
         self.assertFalse([cmd for cmd in docker.commands() if cmd == "pull"])
 
     def test_consent_copies_from_the_main_store_and_downloads_nothing(self):
-        rid, docker = self._launch({"FAKE_IMAGE": "1", "FAKE_ISOLATED_IMAGE": "0",
-                                    "FAKE_SIZE": str(2 * GIB)}, sock=self.SOCK, pull=True)
+        rid, docker = self._launch(dict(self.COPY, FAKE_SIZE=str(2 * GIB)),
+                                   sock=self.SOCK, pull=True)
         entry = self._entry(rid)
         pull = _wait(lambda: entry.get("pull") if entry.get("pull", {}).get("finished") else None)
         self.assertIsNotNone(pull, "the copy never finished")
@@ -500,26 +735,111 @@ class TestLocalCopy(ImageCase):
         self.assertEqual(pull["pct"], 0)          # 4 KiB streamed of a 2 GiB image
         self.assertIn("main Docker store", pull["note"])
         self.assertEqual(pull["source"], "")
+        self.assertEqual(pull["detail"], "image copied")
         self.assertIsNotNone(self._wait_exited(rid), "the engine never ran")
-        main = self._calls(docker, "")
-        isolated = self._calls(docker, self.SOCK)
-        self.assertIn("save " + self.image, main)
-        self.assertIn("load", [call.split(" ")[0] for call in isolated])
-        self.assertNotIn("pull", [call.split(" ")[0] for call in main])
+        self.assertIn("save " + self.image, self._calls(docker, ""))
+        isolated = [call.split(" ")[0] for call in self._calls(docker, self.SOCK)]
+        self.assertIn("load", isolated)
         self.assertEqual([cmd for cmd in docker.commands() if cmd == "pull"], [],
                          "a local copy is never a download")
         log = self._log(entry)
         self.assertIn("Copying engine image", log)
         self.assertIn("no download", log)
 
-    def test_a_main_store_that_cannot_export_falls_back_to_a_download(self):
-        rid, docker = self._launch({"FAKE_IMAGE": "1", "FAKE_ISOLATED_IMAGE": "0",
-                                    "FAKE_SAVE_RC": "1"}, sock=self.SOCK, pull=True)
+    def test_the_copy_is_proved_by_content_and_tagged_for_this_daemon(self):
+        """`save | load` keeps no digest and the two stores report different
+        image ids, so content is the only proof — and the copy needs a name
+        this daemon can run."""
+        rid, docker = self._launch(self.COPY, sock=self.SOCK, pull=True)
         self.assertIsNotNone(self._wait_exited(rid), "the engine never ran")
-        self.assertIn("pull", self._commands(docker, self.SOCK))
+        isolated = self._calls(docker, self.SOCK)
+        loaded = "sha256:" + "f" * 64                    # load's own id, not the manifest digest
+        self.assertIn("image inspect --format {{json .}} " + loaded, isolated,
+                      "the copy was not read back to prove what it is")
+        self.assertIn("image inspect --format {{json .}} " + self.image, self._calls(docker, ""),
+                      "the main store's own view of the image was not read")
+        self.assertIn("tag " + loaded + " " + self.LOCAL_TAG, isolated)
+        run = next((call for call in isolated if call.startswith("run ")), "")
+        self.assertIn(self.LOCAL_TAG, run, "the run did not use the verified copy")
+        self.assertNotIn(self.image, run,
+                         "a digest this store does not have would make Docker download it")
+        self.assertEqual(docker.store(self.SOCK)["removed"], [])
         log = self._log(self._entry(rid))
-        self.assertIn("could not export the image", log)
-        self.assertIn("downloading it instead", log)
+        self.assertIn("same diff IDs and the same config", log)
+        self.assertIn(self.LOCAL_TAG, log)
+
+    def test_a_copy_that_is_not_the_same_image_is_removed_and_the_launch_stops(self):
+        """The image ids of the two stores never match, so a copy is proved by
+        its layers and config. One that does not match must not run — and it is
+        taken back out, not left for a later launch to pick up."""
+        rid, docker = self._launch(dict(self.COPY, FAKE_LOAD_LAYERS='["sha256:' + "9" * 64 + '"]'),
+                                   sock=self.SOCK, pull=True)
+        entry = _wait(lambda: self._entry(rid).get("error_code") and self._entry(rid))
+        self.assertIsNotNone(entry, "the launch never answered")
+        self.assertEqual(entry["error_code"], "image_copy_failed")
+        self.assertIn("is not the pinned image", entry["error"])
+        self.assertIn("removed", entry["error"])
+        self.assertIn("nothing was downloaded", entry["error"].lower())
+        self.assertTrue(any("--pull" in step for step in entry["error_next"]))
+        loaded = "sha256:" + "f" * 64
+        self.assertIn("image rm " + loaded, self._calls(docker, self.SOCK))
+        self.assertEqual(docker.store(self.SOCK)["removed"], [loaded])
+        self.assertFalse([call for call in self._calls(docker, self.SOCK) if call.startswith("run ")])
+
+    def test_a_copy_that_cannot_be_tagged_is_not_run(self):
+        rid, docker = self._launch(dict(self.COPY, FAKE_TAG_RC="1"), sock=self.SOCK, pull=True)
+        entry = _wait(lambda: self._entry(rid).get("error_code") and self._entry(rid))
+        self.assertIsNotNone(entry, "the launch never answered")
+        self.assertEqual(entry["error_code"], "image_copy_failed")
+        self.assertFalse([call for call in self._calls(docker, self.SOCK) if call.startswith("run ")])
+
+    def test_a_main_store_that_cannot_export_stops_and_offers_a_download(self):
+        """A yes to a copy is not a yes to a download: no fallback, ever."""
+        rid, docker = self._launch(dict(self.COPY, FAKE_SAVE_RC="1"), sock=self.SOCK, pull=True)
+        entry = _wait(lambda: self._entry(rid).get("error_code") and self._entry(rid))
+        self.assertIsNotNone(entry, "the launch never answered")
+        self.assertEqual(entry["error_code"], "image_copy_failed")
+        self.assertIn("could not be copied out of your main Docker store", entry["error"])
+        self.assertIn("Nothing was downloaded", entry["error"])
+        self.assertIn("layer does not exist", entry["error"])
+        self.assertTrue(any("--pull" in step and "Download it instead" in step
+                            for step in entry["error_next"]), entry["error_next"])
+        self.assertEqual([cmd for cmd in docker.commands() if cmd == "pull"], [],
+                         "a failed copy must never become a download")
+        self.assertFalse([call for call in self._calls(docker, self.SOCK) if call.startswith("run ")])
+
+    def test_a_second_launch_runs_the_verified_copy_without_copying_again(self):
+        """The tag a verified copy left behind is what a later launch uses: the
+        digest is absent, so `docker run tag@digest` would download 30 GB."""
+        rid, docker = self._launch({"FAKE_IMAGE": "1", "FAKE_ISOLATED_IMAGE": "0",
+                                    "FAKE_LOCAL_TAG": "1",
+                                    "FAKE_LOCAL_TAG_NAME": self.LOCAL_TAG}, sock=self.SOCK)
+        self.assertIsNotNone(self._wait_exited(rid), "the engine never ran")
+        self.assertEqual([cmd for cmd in docker.commands() if cmd in ("save", "load", "pull")], [])
+        run = next((call for call in self._calls(docker, self.SOCK) if call.startswith("run ")), "")
+        self.assertIn(self.LOCAL_TAG, run)
+
+    def test_a_copy_that_fills_the_disk_reports_the_disk_not_a_broken_pipe(self):
+        """`load` exits first and the copy loop only sees a broken pipe: the
+        cause is in load's words."""
+        rid, docker = self._launch(dict(self.COPY, FAKE_LOAD_RC="1"), sock=self.SOCK, pull=True)
+        entry = _wait(lambda: self._entry(rid).get("error_code") and self._entry(rid))
+        self.assertIsNotNone(entry, "the launch never answered")
+        self.assertEqual(entry["error_code"], "disk_full")
+        self.assertIn("disk filled up", entry["error"])
+        self.assertNotIn("Broken pipe", entry["error"])
+        self.assertNotEqual(entry["error_code"], "start_failed")
+
+    def test_a_cancelled_copy_does_not_say_the_image_was_copied(self):
+        rid, docker = self._launch(dict(self.COPY, FAKE_SAVE_CHUNKS="60",
+                                        FAKE_SAVE_CHUNK_BYTES=str(1 << 20),
+                                        FAKE_SAVE_SLEEP="0.05"), sock=self.SOCK, pull=True)
+        entry = self._entry(rid)
+        self.assertIsNotNone(_wait(lambda: (entry.get("pull") or {}).get("mode") == "copy"), "the copy never began")
+        runtime.stop_server(rid)
+        self.assertIsNotNone(_wait(lambda: entry["status"] in ("stopped", "exited")), "the launch never stopped")
+        self.assertEqual(entry["pull"]["detail"], "copy stopped")
+        self.assertEqual([cmd for cmd in docker.commands() if cmd == "pull"], [])
 
     def _log(self, entry):
         with open(entry["log"], encoding="utf-8") as stream:
@@ -532,6 +852,158 @@ class TestLocalCopy(ImageCase):
 
     def _commands(self, docker, sock):
         return [call.split(" ")[0] for call in self._calls(docker, sock)]
+
+
+# ================================ the consent question, from the CLI and the API
+
+class _CliClient:
+    """What `b70 launch` needs from the daemon: scripted state answers, a dry
+    build that carries the plan's warnings, and the launch POST."""
+
+    def __init__(self, states, warnings=None, running_id="img-test-vllm"):
+        self.states = states
+        self.warnings = list(warnings or [])
+        self.running_id = running_id
+        self.posts = []
+        self.gets = 0
+
+    def get(self, path, timeout=None):
+        if path == "/api/state":
+            self.gets += 1
+            running = self.states[min(self.gets - 1, len(self.states) - 1)]
+            return {"recipes": catalog.RECIPES, "running": running,
+                    "preflight": {"devices": [], "default": {"gpus": [0]}}}
+        if path == "/api/scan":
+            return {"matches": {}}
+        return {}
+
+    def post(self, path, obj=None, timeout=None):
+        self.posts.append((path, dict(obj or {})))     # a copy: the caller mutates cfg
+        if path == "/api/build":
+            return {"warnings": self.warnings}
+        return {"id": self.running_id, "status": "starting"}
+
+
+def _cli_args(*extra):
+    return cli.build_parser().parse_args(["launch", "qwen36-35b", "-e", "llamacpp",
+                                          "--port", "8000", *extra])
+
+
+class TestConsentQuestion(ImageCase):
+    """A missing engine image is asked about before anything is downloaded —
+    from the plan, from the API's pre-check, or from an entry that stopped for
+    it (the isolated EXL3 daemon is only up during a launch)."""
+
+    SOCK = "/run/le-images-exl3.sock"
+
+    def _run(self, client, *extra, json_mode=False, answer="y"):
+        """`b70 launch` against a scripted daemon; ``self.asked`` collects every
+        question the CLI put to the user."""
+        out, err = io.StringIO(), io.StringIO()
+        asked = []
+        stdin = mock.Mock(isatty=lambda: True)
+
+        def answer_with(prompt=""):
+            asked.append(prompt)
+            return answer
+
+        with mock.patch.object(cli, "daemon_client", return_value=client), \
+                mock.patch.object(cli, "_TTY", True), \
+                mock.patch.object(cli.sys, "stdin", stdin), \
+                mock.patch("builtins.input", answer_with), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                mock.patch.object(cli, "_JSON", json_mode):
+            rc = cli.cmd_launch(argparse.Namespace(api="http://127.0.0.1:7570", token="t",
+                                                   json=json_mode, quiet=True, no_autostart=True),
+                                _cli_args(*extra))
+        self.asked = asked
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_b70_launch_says_a_configured_llama_bin_will_not_be_used(self):
+        """The plan warning was only in `--dry-run`; the launch itself said
+        nothing while it ran the engine in a container."""
+        planned = builders.common.native_path_warning("/opt/llama/llama-server", self.image)
+        other = "This recipe is the fastest one on this card."
+        entry = {"id": "img-test-vllm", "status": "running", "endpoint": "http://127.0.0.1:8000/v1"}
+        client = _CliClient([[entry]], warnings=[planned, other])
+        rc, out, err = self._run(client, "--no-test")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("llama_bin /opt/llama/llama-server does not exist", out)
+        self.assertIn("runs the engine in a container", out)
+        self.assertNotIn(other, out)
+
+    def test_an_entry_that_stopped_for_a_missing_image_asks_and_relaunches_with_pull(self):
+        stopped = {"id": "img-test-vllm", "status": "exited",
+                   "error_code": "image_not_pulled", "error_title": "The engine image is not downloaded yet",
+                   "error": "engine:1 is not on this computer.", "error_next": ["Run it with --pull."],
+                   "compressed_bytes": 4 * GIB, "unpacked_bytes": 16 * GIB}
+        running = {"id": "img-test-vllm", "status": "running", "endpoint": "http://127.0.0.1:8000/v1"}
+        client = _CliClient([[], [stopped], [running]])
+        rc, _out, err = self._run(client, "--no-test")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(self.asked), 1, "the launch never asked before downloading")
+        self.assertIn("Download 4.0 GiB", self.asked[0])        # the question, with the size
+        launches = [obj for path, obj in client.posts if path == "/api/launch"]
+        self.assertEqual(len(launches), 2, "the question was answered but nothing was relaunched")
+        self.assertFalse(launches[0].get("pull"))
+        self.assertTrue(launches[1].get("pull"))
+
+    def test_a_no_to_the_question_starts_nothing(self):
+        stopped = {"id": "img-test-vllm", "status": "exited", "error_code": "image_not_pulled",
+                   "error_title": "The engine image is not downloaded yet",
+                   "error": "engine:1 is not on this computer.", "error_next": []}
+        client = _CliClient([[], [stopped]], warnings=[])
+        rc, _out, err = self._run(client, "--no-test", answer="n")
+        self.assertEqual(rc, 1)
+        self.assertEqual(len(self.asked), 1)
+        self.assertIn("✗ The engine image is not downloaded yet", err)
+        self.assertEqual(len([1 for path, _o in client.posts if path == "/api/launch"]), 1)
+
+    def test_the_api_asks_before_launching_on_the_isolated_daemon(self):
+        """The pre-check used to skip every launch with a docker_sock, so the
+        app's confirm never appeared and the entry stopped later with
+        image_not_pulled."""
+        built = self._built("img-test-vllm", support_env.free_port(), sock=self.SOCK)
+        check = {"devices": [{"render": "/dev/dri/renderD128", "b70": True, "accessible": True,
+                              "busy": False, "busy_by": "", "label": "Arc Pro B70 · 0b:00.0"}],
+                 "foreign": [], "blockers_by_kind": {"native": [], "docker": [], "exl3": []},
+                 "blocker_info": {}}
+        cfg = self._cfg(support_env.free_port())
+        with _Docker(self.image, FAKE_IMAGE="1", FAKE_ISOLATED_IMAGE="0"):
+            body, code = self._api_launch(cfg, built, check)
+        self.assertEqual(code, 409)
+        self.assertEqual(body["error_code"], "image_not_pulled")
+        self.assertIn("main Docker store", body["error"])
+        self.assertIn("Nothing was downloaded", body["error"])
+        self.assertTrue(body["error_next"][0].endswith("--pull`") or "--pull" in body["error_next"][0])
+
+    def test_a_daemon_that_is_not_up_yet_does_not_block_the_launch(self):
+        """Before its first launch the isolated dockerd is not running: the
+        question then comes from the entry, never a false "not on this
+        computer"."""
+        built = self._built("img-test-vllm", support_env.free_port(), sock=self.SOCK)
+        check = {"devices": [{"render": "/dev/dri/renderD128", "b70": True, "accessible": True,
+                              "busy": False, "busy_by": "", "label": "Arc Pro B70 · 0b:00.0"}],
+                 "foreign": [], "blockers_by_kind": {"native": [], "docker": [], "exl3": []},
+                 "blocker_info": {}}
+        cfg = self._cfg(support_env.free_port())
+        with _Docker(self.image, FAKE_IMAGE="0", FAKE_DOWN_SOCKS=self.SOCK):
+            body, code = self._api_launch(cfg, built, check)
+            self.assertEqual(code, 200, body)
+            # the launch itself then reports the daemon that would not start
+            entry = _wait(lambda: next((e for e in runtime.servers_snapshot()
+                                        if e["id"] == body["id"] and e["status"] != "starting"), None), 15)
+            self.assertIsNotNone(entry, "the launch never answered")
+            self.assertEqual(entry["error_code"], "docker_daemon_down")
+            runtime.RUNNING.pop(body["id"], None)
+
+    def _api_launch(self, cfg, built, check):
+        with mock.patch.object(http_api.builders, "build", return_value=built), \
+                mock.patch.object(http_api.runtime, "preflight", return_value=check), \
+                mock.patch.object(http_api.harness, "harness_line", return_value=""), \
+                mock.patch.object(http_api.hardware, "CLIENT_CACHE", {"ts": 0}), \
+                mock.patch.object(http_api.hardware, "PREFLIGHT_CACHE", {"ts": 0}):
+            return http_api._launch(cfg)
 
 
 # ================================================ F9: what a load time covers

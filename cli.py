@@ -488,21 +488,41 @@ def _card_note(card):
     return dim(f" · display card ({desk:,.0f} MiB desktop)" if desk else " · display card")
 
 
-def _display_launch_warning(c, model_id, engine, ctx, gpus):
-    """The plan's display-card sentence, said before the launch starts. It
-    comes from the daemon's own dry build, so the numbers are the budget the
-    engine will really get (and engines that take no budget never get one)."""
+# Warnings that change what a launch does, said before it starts: which card
+# runs the engine (and whether its context fits) and whether the native binary
+# the settings name is really the one that runs. Anything else in the plan is
+# advice, and the dry run is where advice belongs.
+
+
+def _launch_warnings(c, model_id, engine, ctx, gpus):
+    """The plan's warnings that matter for *this* launch, from the daemon's own
+    dry build — so the numbers are the budget the engine will really get."""
     if c is None:
-        return None
+        return []
     cfg = {"model_id": model_id, "engine": engine, "gpus": list(gpus or []), "dry_run": True}
     if ctx:
         cfg["ctx"] = ctx
     try:
         built = c.post("/api/build", cfg, timeout=30)
     except CliError:
-        return None
-    return next((w for w in built.get("warnings") or []
-                 if "drives the desktop" in w and "may not fit" in w), None)
+        return []
+    out = []
+    for warning in built.get("warnings") or []:
+        if not isinstance(warning, str):
+            continue
+        display = "drives the desktop" in warning
+        if display and "may not fit" not in warning:
+            continue
+        if display or "llama_bin" in warning:
+            out.append(warning)
+    return out
+
+
+def _display_launch_warning(c, model_id, engine, ctx, gpus):
+    """The display-card sentence alone (the interactive picker has the cards on
+    screen and only needs that one)."""
+    return next((w for w in _launch_warnings(c, model_id, engine, ctx, gpus)
+                 if "drives the desktop" in w), None)
 
 
 def _entry_on_port(entries, port):
@@ -1576,10 +1596,11 @@ def cmd_launch(g, a):
             return 0
         # said before anything starts: a display card leaves less VRAM than the
         # recipe was tuned for, and the free card is named
-        display_warn = None if attached is not None else _display_launch_warning(
-            c, cfg["model_id"], cfg["engine"], cfg.get("ctx"), gpus)
-        if display_warn:
-            print(f"  {WARN} {yellow(display_warn)}", file=sys.stderr if g.json else sys.stdout)
+        if attached is None:
+            for warning in _launch_warnings(c, cfg["model_id"], cfg["engine"],
+                                            cfg.get("ctx"), gpus):
+                print(f"  {WARN} {yellow(warning)}",
+                      file=sys.stderr if g.json else sys.stdout)
 
 
     if a.dry_run:
@@ -1660,11 +1681,42 @@ def cmd_launch(g, a):
     try:
         ent = _wait_ready(c, rid, a.timeout, quiet=g.json or g.quiet)
     except LaunchFailed as exc:
-        if g.json:
-            jprint(dict(_failure_json(exc.failure, str(exc)), id=rid))
+        body = exc.failure or {}
+        # An entry that stopped for a missing engine image (the isolated EXL3
+        # daemon is only up during a launch, so the pre-check could not ask)
+        # gets the same question here: a download is never taken quietly.
+        if (attached is None and not cfg.get("pull")
+                and body.get("error_code") == "image_not_pulled" and _ask_to_pull(body, g)):
+            cfg["pull"] = True
+            try:
+                out = spin_while("preparing launch", lambda: c.post("/api/launch", cfg, timeout=60))
+            except CliError as again:
+                if g.json:
+                    jprint(_failure_json(getattr(again, "body", None) or {}, str(again)))
+                    return 1
+                _print_failure(getattr(again, "body", None) or {})
+                return 1
+            if out.get("error_code"):
+                if g.json:
+                    jprint(_failure_json(out, out.get("error") or "launch failed"))
+                else:
+                    _print_failure(out)
+                return 1
+            rid = out.get("id") or rid
+            try:
+                ent = _wait_ready(c, rid, a.timeout, quiet=g.json or g.quiet)
+            except LaunchFailed as stopped:
+                if g.json:
+                    jprint(dict(_failure_json(stopped.failure, str(stopped)), id=rid))
+                    return 1
+                _print_failure(stopped.failure)
+                return 1
+        else:
+            if g.json:
+                jprint(dict(_failure_json(exc.failure, str(exc)), id=rid))
+                return 1
+            _print_failure(exc.failure)
             return 1
-        _print_failure(exc.failure)
-        return 1
     except CliError as exc:
         # the daemon itself stopped answering; the engine is not this CLI's to judge
         if g.json:
@@ -2894,8 +2946,8 @@ def build_parser():
     s.add_argument("--no-wait", action="store_true",
                    help="return immediately after the launch is accepted")
     s.add_argument("--pull", action="store_true",
-                   help="download the recipe's pinned engine image first if it is missing "
-                        "(several GB), or copy it from the main Docker store when it is there")
+                   help="get the recipe's pinned engine image first if it is missing: a copy "
+                        "from your main Docker store when it is there, otherwise a download")
     s.add_argument("--pull-anyway", action="store_true",
                    help="get the image even when the estimate would leave the Docker disk "
                         "under 10 GiB or a tenth of the disk free (implies --pull)")

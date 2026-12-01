@@ -222,14 +222,27 @@ cancels it). `--timeout` bounds the wait; `--no-wait` skips it. Ctrl+C never
 kills the engine — it detaches and prints the follow-up commands.
 
 A missing engine image is never downloaded unasked, and the question carries
-the numbers: the registry's own compressed size, the space it takes unpacked
-(an estimate, about four times the download) and the free space of the Docker
-store that would receive it. When that store is the isolated EXL3 daemon's own
-and the same pinned digest already sits in the main Docker store, the image is
-copied (`docker save | docker load`, shown as `pulling image … copied`) instead
-of downloaded. A pull or copy that would leave the store under 10 GiB or under
-10% of the disk free is refused with the shortfall named; `--pull-anyway` goes
-ahead anyway.
+the numbers: the registry's own compressed size (or "unknown size" when the
+registry cannot be asked), the space it takes unpacked (an estimate, about four
+times the download) and the free space of the Docker store that would receive
+it. When that store is the isolated EXL3 daemon's own and the same pinned
+digest already sits in the main Docker store, the image is copied (`docker save
+| docker load`, shown as `pulling image … copied`) instead of downloaded. That
+dockerd is only up during a launch, so when it was not running yet the question
+comes from the entry instead: `b70 launch` shows the same numbers and, on a yes,
+relaunches with `--pull`. A pull or copy that would leave the store under
+10 GiB or under 10% of the disk free is refused with the shortfall named;
+`--pull-anyway` goes ahead anyway.
+
+A copy is proved before anything runs under it: Docker's `save | load` keeps
+neither the digest nor the image id (the main store reports the registry's
+manifest digest, the copy its config digest), so the launcher compares the diff
+ID of every layer and the image config on both daemons, tags the copy
+`b70-local/<image-name>:<digest prefix>` and runs that tag from then on. A copy
+that does not match is removed and the launch stops with `The engine image
+could not be copied`; a main store that will not export the image stops the
+same way. Neither ever becomes a download: the next step offers `--pull` and
+says it is one.
 
 A recorded load time starts when the engine process or container starts, not
 when the launch was accepted, so an image download is never counted as load
