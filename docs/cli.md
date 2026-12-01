@@ -43,7 +43,7 @@ Stdlib only, Python 3.9+, no GUI dependencies. Installed as
 | `b70 monitor` | live dashboard on a TTY; one snapshot when piped (`-f` streams, `--once` single) |
 | `b70 logs <rid>` | engine log tail (`-f` follow by byte offset, `-n` lines, default 60) |
 | `b70 test [rid|port] [prompt]` | smoke prompt end-to-end; latency + approx tok/s (`--show-thinking` also prints the reasoning text) |
-| `b70 download <model> -e <eng>` | fetch the recipe artifact; size/space check first, then progress to done (`--dry-run` shows the check only, `--yes` skips the question) |
+| `b70 download <model> -e <eng>` | prints the source (link pinned to a commit, publisher, license, access, files, disk before/after), asks "Download from this link?", then shows progress until every file is checked against its Hugging Face hash (`--dry-run` shows the source only, `--yes` skips the question but still prints the source, `--cancel` stops a running download; running it again re-attaches) |
 | `b70 open [ui|rid|port]` | open UI or engine endpoint; prints the URL + SSH hint when headless |
 | `b70 env [rid]` | `export OPENAI_BASE_URL/OPENAI_API_KEY/OPENAI_MODEL_NAME` |
 | `b70 agent <client> [rid]` | open a coding agent (`pi`, `omp`, `droid`, `codex`, `deepseek`) on a running model |
@@ -214,7 +214,8 @@ local agents an OpenAI client.
 - Launching a rid that's already up short-circuits with its endpoint — it
   never spawns a second engine.
 - Downloads resume via `.part` files; Ctrl+C on `b70 download` detaches —
-  the daemon keeps fetching. A repository whose file sizes cannot be read is
+  the daemon keeps fetching, and the same command re-attaches. Each failure
+  prints a title, one plain sentence and the command to try again. A repository whose file sizes cannot be read is
   refused before the download starts, because the free-space check would be
   meaningless without them.
 - `b70 logs -f` polls with a byte offset, so a rotated or truncated log cannot

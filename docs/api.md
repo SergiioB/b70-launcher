@@ -428,9 +428,16 @@ always publish on `127.0.0.1` only.
 `{"model_id", "engine", "confirm"?}`.
 
 - Without `confirm`: the plan —
-  `{"size_bytes", "partial_bytes", "remaining_bytes", "dest_dir", "free_bytes", "enough", "error", "groups"}` with
-  `groups: [{"repo", "dest_dir", "files", "size_bytes", "partial_bytes", "label"}]` (an
+  `{"size_bytes", "partial_bytes", "remaining_bytes", "dest_dir", "free_bytes", "free_after_bytes", "need_bytes", "enough", "error", "error_code", "groups"}` with
+  `groups: [{"repo", "dest_dir", "files", "size_bytes", "partial_bytes", "label", "revision", "pinned", "commit", "source_url", "license", "author", "last_modified", "verifiable_files", "gated", "repo_url"}]` (an
   `exl3`/`vllm-dflash` recipe can have a `main` and a `draft` group).
+  The plan resolves the recipe's `revision` (or `main`) to one `commit`;
+  `pinned` says whether the recipe named it. `source_url` is
+  `https://huggingface.co/<repo>/tree/<commit>` — what the user is asked to
+  confirm. `verifiable_files` counts files with a listed hash.
+  `error_code` names a refusal: `space`, `gated`, `auth`, `hold`, `recipe`,
+  `unapproved`, `listing`, `offline`, `timeout`, `network`, `tls`,
+  `not_found`, `rate_limited`, `server`.
   `partial_bytes` counts complete files of the right size plus `.part` files
   already on disk; `enough` compares free space with `remaining_bytes` × 1.05, so
   a paused download can resume on a nearly full disk. Cancelling keeps the
@@ -449,10 +456,17 @@ always publish on `127.0.0.1` only.
 `download.revision` is validated as `[A-Za-z0-9._-]+`. `kind=file` fetches
 `name` + `extra_files` into `models_dir`; `kind=snapshot` fetches the repo into
 `ovms_repo` (openvino) or `models_dir` (others), under the repo basename or
-`download.dest`. Files stream via `.part` (4 attempts for network errors, none
-for 401/403); existing files are reused only when sizes match. Free space must
+`download.dest`. The transfer fetches the plan's `commit`, never a newer
+`main`. Files stream via `.part` (4 attempts for network-shaped failures —
+timeouts, dropped connections, 429, 5xx — and none for 401/403, 404, a full
+disk or a write permission error). Each file must match the hash Hugging Face
+lists for it (SHA-256 for LFS files, git blob SHA-1 otherwise) before it is
+renamed into place: a mismatched transfer deletes its `.part`; a mismatched
+file already on disk is left untouched and named in the error. Free space must
 cover the remaining bytes × 1.05, and an unknown remote size refuses the
-download. Completion triggers a rescan.
+download. Completion triggers a rescan. A directory only counts as a detected
+model when its weights are complete: no `.part` left, at least one weight
+file, and every shard its weight index names.
 
 ### `POST /api/download/cancel`
 

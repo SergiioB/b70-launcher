@@ -286,10 +286,36 @@ class TestWalkRoot(unittest.TestCase):
         write_file(e / "config.json", b"{}")
         write_file(e / "quantization_config.json",
                    json.dumps({"quant_method": "exl3"}).encode())
+        write_file(e / "model.safetensors")
         done, items = self._walk()
         self.assertTrue(done)
         self.assertEqual(items["snapshots"]["hf-model"]["kind"], "vllm")
         self.assertEqual(items["snapshots"]["exl3-model"]["kind"], "exl3")
+
+    def test_incomplete_model_dirs_are_not_models(self):
+        """A dir that would fail to load must never look launchable: config
+        without weights, a launcher partial still present, or a shard the
+        weight index names that is not on disk."""
+        bare = self.root / "config-only"
+        write_file(bare / "config.json", b"{}")
+        partial = self.root / "partial"
+        write_file(partial / "config.json", b"{}")
+        write_file(partial / "a.safetensors")
+        write_file(partial / "b.safetensors.part")
+        sharded = self.root / "sharded"
+        write_file(sharded / "config.json", b"{}")
+        write_file(sharded / "model-00001-of-00002.safetensors")
+        write_file(sharded / "model.safetensors.index.json", json.dumps({"weight_map": {
+            "a": "model-00001-of-00002.safetensors", "b": "model-00002-of-00002.safetensors"}}).encode())
+        done, items = self._walk()
+        self.assertTrue(done)
+        for name in ("config-only", "partial", "sharded"):
+            self.assertNotIn(name, items["snapshots"], name)
+        write_file(sharded / "model-00002-of-00002.safetensors")
+        (partial / "b.safetensors.part").rename(partial / "b.safetensors")
+        _, items = self._walk()
+        self.assertEqual(items["snapshots"]["sharded"]["kind"], "vllm")
+        self.assertEqual(items["snapshots"]["partial"]["kind"], "vllm")
 
     def test_model_dir_not_descended(self):
         d = self.root / "ov2"

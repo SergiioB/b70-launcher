@@ -138,6 +138,44 @@ def read_exl3_bits(model_dir):
         return set()
 
 
+WEIGHT_EXTS = (".safetensors", ".bin", ".pt", ".pth")
+WEIGHT_INDEXES = ("model.safetensors.index.json", "pytorch_model.bin.index.json")
+
+
+def _model_kind(dirpath, names):
+    """Kind of the model dir holding files `names` (lowercased): "openvino",
+    "vllm", "exl3" — or None when it is not a COMPLETE model dir.
+
+    Incomplete means: a launcher partial (``*.part``) is still present, there
+    are no weight files at all (a config.json alone is not a model), or the
+    weight index lists a shard that is missing. Such dirs must never look
+    launchable; the download plan counts their bytes and resumes them."""
+    import json
+    if any(n.endswith(".part") for n in names):
+        return None
+    if any(n.startswith("openvino_language_model.") for n in names) or \
+            (any(n.endswith(".xml") for n in names) and any(n.endswith(".bin") for n in names)):
+        return "openvino"
+    if not any(n.endswith(WEIGHT_EXTS) for n in names):
+        return None
+    for index in WEIGHT_INDEXES:
+        if index in names:
+            try:
+                shards = json.loads((Path(dirpath) / index).read_text()).get("weight_map", {}).values()
+            except (OSError, ValueError, AttributeError):
+                return None
+            if any(str(s).lower() not in names for s in shards):
+                return None
+    qc = Path(dirpath) / "quantization_config.json"
+    if "quantization_config.json" in names and qc.is_file():
+        try:
+            if json.loads(qc.read_text()).get("quant_method") == "exl3":
+                return "exl3"
+        except (OSError, ValueError, AttributeError):
+            pass
+    return "vllm"
+
+
 def _walk_root(root, items, deadline):
     """Depth-limited iterative walk; returns False when the time budget ran out.
 
@@ -145,8 +183,8 @@ def _walk_root(root, items, deadline):
     directories are tagged openvino (IR xml+bin pairs or the
     openvino_language_model.* prefix) or vllm (HF layout: config.json and/or
     *.safetensors); vllm dirs whose quantization_config says exl3 are tagged
-    exl3. Model dirs are never descended into."""
-    import json
+    exl3 (see _model_kind: incomplete dirs are not model dirs). Model dirs are
+    never descended into."""
     stack = [(root, 0)]
     while stack:
         dirpath, depth = stack.pop()
@@ -179,22 +217,7 @@ def _walk_root(root, items, deadline):
                         continue
         except (PermissionError, OSError):
             continue
-        has_ov = any(n.startswith("openvino_language_model.") for n in names) or \
-                 (any(n.endswith(".xml") for n in names) and any(n.endswith(".bin") for n in names))
-        has_vllm = "config.json" in names or any(n.endswith(".safetensors") for n in names)
-        if has_ov:
-            kind = "openvino"
-        elif has_vllm:
-            kind = "vllm"
-            qc = Path(dirpath) / "quantization_config.json"
-            if qc.is_file():
-                try:
-                    if json.loads(qc.read_text()).get("quant_method") == "exl3":
-                        kind = "exl3"
-                except (OSError, ValueError):
-                    pass
-        else:
-            kind = None
+        kind = _model_kind(dirpath, names)
         if kind:
             # a model directory: record it, never descend into its weight files
             cfg = Path(dirpath) / "config.json"
@@ -244,22 +267,8 @@ def _hf_snapshot_entry(snapdir, repo_res, org, repo):
                     continue
     except OSError:
         return None
-    has_ov = any(n.startswith("openvino_language_model.") for n in names) or \
-             (any(n.endswith(".xml") for n in names) and any(n.endswith(".bin") for n in names))
-    has_vllm = "config.json" in names or any(n.endswith(".safetensors") for n in names)
-    if has_ov:
-        kind = "openvino"
-    elif has_vllm:
-        kind = "vllm"
-        qc = Path(snapdir) / "quantization_config.json"
-        if "quantization_config.json" in names and qc.is_file():
-            try:
-                import json
-                if json.loads(qc.read_text()).get("quant_method") == "exl3":
-                    kind = "exl3"
-            except (OSError, ValueError):
-                pass
-    else:
+    kind = _model_kind(snapdir, names)
+    if kind is None:
         return None
     cfg = Path(snapdir) / "config.json"
     return {"path": str(snapdir),

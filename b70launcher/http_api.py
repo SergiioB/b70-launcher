@@ -173,6 +173,12 @@ def _download(cfg):
         return plan, 200
     if plan.get('error') or not plan['enough']:
         return plan, 409
+    shown = cfg.get('commits')
+    if shown is not None and shown != [g['commit'] for g in plan['groups']]:
+        # the user confirmed a source; a newer upload since then needs its own look
+        return {**plan, 'enough': False, 'error_code': 'changed',
+                'error': 'Hugging Face has a newer upload than the one you confirmed. '
+                         'Look at the new source and confirm again.'}, 409
     did, error = downloads.start_download(model, engine, plan)
     return {'id': did, 'error': error}, 400 if error else 200
 

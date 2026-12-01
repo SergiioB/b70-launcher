@@ -146,20 +146,30 @@ class TestSnapshotDownloadDest(LauncherStateCase):
     """download.dest picks the snapshot directory; default is the repo basename."""
 
     def _run(self, mid, dest_override=None):
+        """Plan + transfer with the HF API mocked; returns (entry or plan, fetched urls, root)."""
         from unittest import mock
         m = json.loads(json.dumps(model(mid)))
         if dest_override is not None:
             m["recipes"]["exl3"]["download"]["dest"] = dest_override
-        did = f"{mid}-exl3"
-        downloads.DOWNLOADS[did] = {"id": did, "state": "queued", "done": 0}
         root = TMP / "dl-models"
         fetched = []
+
+        def info(repo, rev=None):
+            return {"commit": rev if rev and len(rev) == 40 else "b" * 40, "gated": False,
+                    "license": None, "author": "turboderp", "last_modified": None}
         with mock.patch.dict(catalog.SETTINGS, {"models_dir": str(root)}), \
              mock.patch.object(downloads, "resolve_repo", return_value=("turboderp/Qwen3.8-27B-exl3", None)), \
-             mock.patch.object(downloads, "hf_files", return_value={"config.json": 0}), \
-             mock.patch.object(downloads, "_download_file", side_effect=lambda url, dest, e: (fetched.append((url, dest)), write_file(dest))), \
+             mock.patch.object(downloads, "hf_repo_info", side_effect=info), \
+             mock.patch.object(downloads, "hf_files", return_value={"config.json": {"size": 0, "sha256": None, "oid": None}}), \
+             mock.patch.object(downloads, "_fs_free", return_value=1 << 40), \
+             mock.patch.object(downloads, "_download_file", side_effect=lambda url, dest, e, meta: (fetched.append((url, dest)), write_file(dest))[-1] and False), \
              mock.patch.object(scan, "start_scan_async"):
-            downloads.download_worker(did, m, "exl3")
+            plan = downloads.plan_download(m, "exl3")
+            if plan["error"]:
+                return plan, fetched, root
+            did = f"{mid}-exl3"
+            downloads.DOWNLOADS[did] = {"id": did, "state": "queued", "done": 0}
+            downloads.download_worker(did, plan)
         return downloads.DOWNLOADS[did], fetched, root
 
     def test_dest_names_the_directory_and_revision_is_pinned(self):
@@ -167,13 +177,14 @@ class TestSnapshotDownloadDest(LauncherStateCase):
         self.assertEqual(entry["state"], "done", entry.get("error"))
         self.assertEqual(entry["dest"], str(root / "Qwen3.8-27B-exl3-SC_5.00bpw_H6"))
         self.assertIn("/resolve/dfe2f4fd71bf9a1994051d4d47e6460fa96dd723/", fetched[0][0])
-        plain, _, _ = self._run("qwen38-27b")
+        plain, fetched, _ = self._run("qwen38-27b")
         self.assertEqual(plain["dest"], str(root / "Qwen3.8-27B-exl3"))
+        self.assertIn("/resolve/" + "b" * 40 + "/", fetched[0][0])  # unpinned: the commit the plan resolved
 
     def test_dest_rejects_paths(self):
         for bad in ("../escape", "a/b", ".."):
-            entry, fetched, _ = self._run("qwen38-27b-sc5", dest_override=bad)
-            self.assertEqual(entry["state"], "error", bad)
+            plan, fetched, _ = self._run("qwen38-27b-sc5", dest_override=bad)
+            self.assertIn("single directory", plan["error"], bad)
             self.assertEqual(fetched, [])
 
 
