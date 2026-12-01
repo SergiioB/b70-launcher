@@ -1348,7 +1348,8 @@ def _load_note(entry):
         return entry.get("phase") or ""
     pull = entry.get("pull")
     if pull and not pull.get("finished"):
-        base = f"pulling image {pull.get('label') or pull.get('image') or ''}"
+        verb = "copying image" if pull.get("mode") == "copy" else "pulling image"
+        base = f"{verb} {pull.get('label') or pull.get('image') or ''}"
         if pull.get("pct") is not None:
             base += f" {pull['pct']}%"
         return f"{base} · {pull['detail']}" if pull.get("detail") else base
@@ -1413,14 +1414,33 @@ def _wait_ready(c, rid, timeout, quiet=False):
         raise SystemExit(130)
 
 
+def _pull_cost_line(body):
+    """The sizes a yes commits to, for the question: the download, the estimate
+    unpacked and what is free where it lands."""
+    def size(key):
+        value = body.get(key)
+        return launch_errors.human_bytes(value) if isinstance(value, (int, float)) else ""
+
+    if body.get("copy_from") is not None:
+        return size("unpacked_bytes") or "the image"
+    text = size("compressed_bytes") or "the image"
+    if size("unpacked_bytes"):
+        text += f", about {size('unpacked_bytes')} on disk"
+    if size("free_bytes"):
+        text += f", {size('free_bytes')} free there"
+    return text
+
+
 def _ask_to_pull(body, g):
     """A missing engine image is never pulled behind the user's back: on a
-    terminal, show what is missing and ask; scripts need --pull."""
+    terminal, show what is missing — the download, the space it takes and the
+    free space where it lands — and ask; scripts need --pull."""
     if body.get("error_code") != "image_not_pulled" or g.json or not (sys.stdin.isatty() and _TTY):
         return False
     _print_failure(body)
+    verb = "Copy" if body.get("copy_from") is not None else "Download"
     try:
-        answer = input(f"  {bold('Download the engine image now, then launch?')} [y/N] ")
+        answer = input(f"  {bold(verb + ' ' + _pull_cost_line(body) + ' now, then launch?')} [y/N] ")
     except EOFError:
         answer = ""
     return answer.strip().lower() in ("y", "yes", "s", "si", "sí")
@@ -1540,6 +1560,9 @@ def cmd_launch(g, a):
     cfg["no_test"] = bool(getattr(a, "no_test", False))
     if getattr(a, "pull", False):
         cfg["pull"] = True
+    if getattr(a, "pull_anyway", False):
+        cfg["pull"] = True
+        cfg["pull_anyway"] = True
 
     if attached is not None:
         rid = attached["id"]
@@ -1771,7 +1794,8 @@ def _status_word(entry):
         pull = entry.get("pull")
         if pull and not pull.get("finished"):
             pct = f" {pull['pct']}%" if pull.get("pct") is not None else ""
-            return "starting · pulling image" + pct
+            verb = "copying image" if pull.get("mode") == "copy" else "pulling image"
+            return "starting · " + verb + pct
         return "starting · " + (entry.get("phase") or "loading")
     if status == "exited" and entry.get("error_title"):
         return "exited · " + entry["error_title"]
@@ -2798,7 +2822,11 @@ def build_parser():
     s.add_argument("--no-wait", action="store_true",
                    help="return immediately after the launch is accepted")
     s.add_argument("--pull", action="store_true",
-                   help="download the recipe's pinned engine image first if it is missing (several GB)")
+                   help="download the recipe's pinned engine image first if it is missing "
+                        "(several GB), or copy it from the main Docker store when it is there")
+    s.add_argument("--pull-anyway", action="store_true",
+                   help="get the image even when the estimate would leave the Docker disk "
+                        "under 10 GiB or a tenth of the disk free (implies --pull)")
     s.add_argument("--attach", action="store_true",
                    help="if this recipe is already loading, wait for it instead of returning at once")
     s.add_argument("-t", "--timeout", type=int, default=900,

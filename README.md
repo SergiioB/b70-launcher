@@ -56,6 +56,26 @@ b70 usage                    # tokens per agent, today and all time
 b70 stop                     # stop the model
 ```
 
+## Requirements
+
+- Linux, an Intel Arc Pro B70 (PCI ID `8086:e223`, any board partner) and the
+  `xe` kernel driver; your user in the `render` and `video` groups.
+- Python 3.9+ for the launcher itself (standard library only, nothing to pip
+  install).
+- **Docker** for every container engine (vLLM XPU, llama.cpp SYCL, OpenVINO,
+  EXL3). Each recipe pins one engine image and pulls that exact digest, never a
+  floating tag. The image is never downloaded without a yes, and the question
+  states the registry's compressed size, the space it takes unpacked (an
+  estimate, about four times the download: 4.0 GiB → 16.1 GiB for the llama.cpp
+  image, 7.2 GiB → 31.8 GiB for EXL3) and the free space of the Docker store
+  that will receive it. A pull that would leave that store under 10 GiB or
+  under 10% of the disk free is refused with the shortfall named; `--pull-anyway`
+  overrides it. EXL3 keeps its images in a second Docker daemon under
+  `exl3_data_root`, and an image the main Docker store already holds is copied
+  there instead of downloaded again.
+- **Passwordless sudo** for the EXL3 daemon commands (`sudo -n`), only if you
+  launch EXL3 recipes.
+
 ## What is new in 0.6.36
 
 - **Every launch failure says what happened and what to do (#34).** Docker not installed, not running or refusing your user; a port already taken (with the program using it and a free port to use instead); a busy, missing or inaccessible GPU; an engine that stops while loading (the last useful log lines, and the cause only when the log or exit status states it: out of memory, killed, a rejected option, a missing file); a load that takes longer than usual. The CLI and the app show the same title, sentence and next steps.

@@ -34,9 +34,13 @@ os.environ['B70_UPDATE_URL'] = f'file://{TMPROOT}/no-such-version.json'
 os.environ.pop('DOCKER_HOST', None)
 os.environ.pop('DOCKER_CONTEXT', None)
 atexit.register(shutil.rmtree, TMPROOT, True)
-from b70launcher import catalog, downloads, hardware, paths, runtime, scan
+from b70launcher import catalog, downloads, hardware, images, paths, runtime, scan
 catalog.load()
 paths.init_state(7570)
+# Engine-image sizes come from a registry, and the suite must never reach one:
+# with a zero wait `images` answers from its cache only (a test that wants a
+# real size starts its own registry and raises this constant for its scope).
+images.PROBE_WAIT_S = 0.0
 # every test runs on the fake host from fakehw/fake_host.py, never this machine
 fake_host.install(TMPROOT / 'fake-host')
 

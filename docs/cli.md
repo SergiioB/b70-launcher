@@ -176,7 +176,9 @@ b70 launch qwen38-27b --dry-run            # resolved cmd/env/warnings, nothing 
 b70 launch qwen36-35b --no-wait            # fire-and-forget; poll with b70 status
 b70 launch nemotron-35 --timeout 1800      # bigger engines need longer than 900s
 b70 launch qwen36-35b -e vllm --attach     # keep waiting for a launch that is still loading
-b70 launch qwen36-35b -e vllm --pull       # download the pinned engine image first if it is missing
+b70 launch qwen36-35b -e vllm --pull       # get the pinned engine image first if it is missing
+b70 launch qwen38-27b-sc5 -e exl3 --pull   # copied from the main Docker store when it is there
+b70 launch qwen36-35b -e vllm --pull-anyway  # same, even on a nearly full Docker disk
 ```
 
 Flags → API fields (`docs/api.md`): `--ctx`→`ctx` · `--port`→`port` ·
@@ -208,6 +210,16 @@ the engine log — or, on a first launch, `pulling image <image> · <progress>`
 while the recipe's engine image is downloaded (once per image; `b70 stop`
 cancels it). `--timeout` bounds the wait; `--no-wait` skips it. Ctrl+C never
 kills the engine — it detaches and prints the follow-up commands.
+
+A missing engine image is never downloaded unasked, and the question carries
+the numbers: the registry's own compressed size, the space it takes unpacked
+(an estimate, about four times the download) and the free space of the Docker
+store that would receive it. When that store is the isolated EXL3 daemon's own
+and the same pinned digest already sits in the main Docker store, the image is
+copied (`docker save | docker load`, shown as `pulling image … copied`) instead
+of downloaded. A pull or copy that would leave the store under 10 GiB or under
+10% of the disk free is refused with the shortfall named; `--pull-anyway` goes
+ahead anyway.
 
 ### When a launch fails
 

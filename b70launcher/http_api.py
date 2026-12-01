@@ -185,9 +185,12 @@ def _launch(cfg):
         except launch_errors.LaunchFailure as exc:
             return launch_errors.error_body(exc, id=built['rid']), 409
         if not present:
+            # the numbers a yes would commit to: the registry's own compressed
+            # size, the estimate unpacked, and what is free where it lands
+            facts = runtime.image_facts(built['effective_binary'])
             return launch_errors.error_body(launch_errors.image_not_pulled(
                 built['effective_binary'], cfg.get('model_id') or cfg.get('model') or '', built['engine'],
-                path=cfg.get('custom_path')),
+                path=cfg.get('custom_path'), facts=facts, target_sock=built.get('docker_sock') or ''),
                 id=built['rid']), 409
     try:
         rid = runtime.launch(cfg, built)
