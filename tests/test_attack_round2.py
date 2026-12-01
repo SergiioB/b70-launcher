@@ -44,8 +44,12 @@ import b70launcher.selfupdate as selfupdate
 ROOT = Path(__file__).resolve().parent.parent
 SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 
-# get.sh lives in the site repo (xecores.com/downloads/get.sh), not this one.
-GET_SH = Path(os.environ.get("B70_GET_SH") or "/home/sergio/projects/xecores/public/downloads/get.sh")
+# get.sh is published from the site repo (xecores.com/downloads/get.sh), not
+# this one, so there is nothing in this tree to point at: a checkout here must
+# never read another checkout on the developer's disk (that made the result
+# depend on who ran it). Set B70_GET_SH to the published file to run these
+# cases; unset, they skip with that instruction.
+GET_SH = Path(os.environ["B70_GET_SH"]) if os.environ.get("B70_GET_SH") else None
 
 
 def sha256_bytes(data):
@@ -240,6 +244,8 @@ class GetShHarness(TempCase):
 
     def setUp(self):
         super().setUp()
+        if GET_SH is None:
+            self.skipTest("B70_GET_SH is unset; point it at the published get.sh")
         if not GET_SH.is_file():
             self.skipTest(f"get.sh not found at {GET_SH}; set B70_GET_SH")
         self.bin = self.tmp / "bin"

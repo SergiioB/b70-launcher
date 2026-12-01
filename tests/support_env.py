@@ -7,11 +7,13 @@ import socket
 import sys
 import tempfile
 import unittest
-from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+FAKEHW = ROOT / "tests" / "fakehw"      # sitecustomize.py + fake_host.py
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(FAKEHW))
+import fake_host  # noqa: E402  (the deterministic machine, see fakehw/fake_host.py)
 TMPROOT = Path(tempfile.mkdtemp(prefix='b70-launcher-tests-')).resolve()
 FAKE_HOME = TMPROOT / 'home'
 FAKE_STATE = TMPROOT / 'xdg-state'
@@ -27,6 +29,8 @@ atexit.register(shutil.rmtree, TMPROOT, True)
 from b70launcher import catalog, downloads, hardware, paths, runtime, scan
 catalog.load()
 paths.init_state(7570)
+# every test runs on the fake host from fakehw/fake_host.py, never this machine
+fake_host.install(TMPROOT / 'fake-host')
 
 
 def free_port():
@@ -42,31 +46,31 @@ def write_file(path, data=b'\0' * 256):
     return path
 
 
-def server_env(home, state, extra=None):
-    env = {'HOME': str(home), 'XDG_STATE_HOME': str(state),
-           'B70_UPDATE_URL': f'file://{TMPROOT}/no-such-version.json',
-           'PATH': str(EMPTY_BIN), 'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8'}
-    env.update(extra or {})
+def _host_mode(env):
+    """Forward the fake-host selector to a child (see fakehw/fake_host.py)."""
+    if os.environ.get('B70_TEST_HOST'):
+        env['B70_TEST_HOST'] = os.environ['B70_TEST_HOST']
     return env
 
 
-def _nondisplay_preflight(real):
-    """Deterministic display state for build tests: the dev host's GPU 0 may
-    drive the desktop, which would cap gmu/ctx in recipe-default assertions.
-    Only the default /sys probe is normalized — a fake sysfs_root or injected
-    clients (the display-detection tests) pass through untouched."""
-    def wrapper(*args, **kwargs):
-        if kwargs.get('sysfs_root', '/sys') != '/sys' or kwargs.get('clients') is not None:
-            return real(*args, **kwargs)
-        data = real(*args, **kwargs)
-        for dev in data.get('devices') or ():
-            dev['is_display'] = False
-            dev['desktop_vram_mib'] = 0.0
-        for card in (data.get('profile') or {}).get('cards') or ():
-            card['is_display'] = False
-            card['desktop_vram_mib'] = 0.0
-        return data
-    return wrapper
+def server_env(home, state, extra=None):
+    """Env for a launcher.py/cli.py child: fake HOME/state, no PATH tools, and
+    the fake host installed through PYTHONPATH (tests/fakehw/sitecustomize.py)."""
+    env = {'HOME': str(home), 'XDG_STATE_HOME': str(state),
+           'B70_UPDATE_URL': f'file://{TMPROOT}/no-such-version.json',
+           'PATH': str(EMPTY_BIN), 'PYTHONPATH': str(FAKEHW),
+           'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8'}
+    env.update(extra or {})
+    return _host_mode(env)
+
+
+def child_env(extra=None):
+    """Minimal child env for a CLI/daemon run that keeps the parent's tools."""
+    env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'),
+           'PYTHONPATH': str(FAKEHW), 'NO_COLOR': '1',
+           'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8'}
+    env.update(extra or {})
+    return _host_mode(env)
 
 
 class LauncherStateCase(unittest.TestCase):
@@ -78,11 +82,6 @@ class LauncherStateCase(unittest.TestCase):
         self._saved = [(module, name, copy.deepcopy(getattr(module, name))) for module, name in self._STATE]
         self._running = dict(runtime.RUNNING)
         self._downloads = dict(downloads.DOWNLOADS)
-        patcher = mock.patch.object(
-            hardware, 'hardware_preflight',
-            _nondisplay_preflight(hardware.hardware_preflight))
-        patcher.start()
-        self.addCleanup(patcher.stop)
         catalog.SETTINGS['sync_clients'] = False
 
     def tearDown(self):

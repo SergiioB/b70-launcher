@@ -275,16 +275,12 @@ class TestCliE2E(unittest.TestCase):
 
     def b70(self, *argv, extra_env=None):
         """Run the CLI against the test daemon; return (rc, stdout, stderr)."""
-        env = {
+        env = support_env.child_env({
             "HOME": str(self.home),
             "XDG_STATE_HOME": str(self.state),
-            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "B70_API": f"http://127.0.0.1:{self.port}",
             "B70_TOKEN": self.token,
-            "NO_COLOR": "1",
-            "LANG": "C.UTF-8",
-            "LC_ALL": "C.UTF-8",
-        }
+        })
         if extra_env:
             env.update(extra_env)
         r = subprocess.run([sys.executable, str(ROOT / "cli.py"), *argv],
