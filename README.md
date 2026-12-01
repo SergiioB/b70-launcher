@@ -72,12 +72,15 @@ b70 stop                     # stop the model
   under 10% of the disk free is refused with the shortfall named; `--pull-anyway`
   overrides it. EXL3 keeps its images in a second Docker daemon under
   `exl3_data_root`, and an image the main Docker store already holds is copied
-  there instead of downloaded again.
+  there instead of downloaded again — verified layer by layer, and tagged
+  `b70-local/<image>:<digest prefix>` on that daemon, because a copy keeps no
+  digest and `docker run` on the pinned reference would download it again.
 - **Passwordless sudo** for the EXL3 daemon commands (`sudo -n`), only if you
   launch EXL3 recipes.
 
 ## What is new in 0.6.37
 
+- **An engine image that is already on this computer is copied, not downloaded again — and the copy is proved before it runs.** An EXL3 recipe runs on its own Docker daemon with a store of its own, which cannot see an image the main store holds: the launch now says where it is, copies it (`docker save | docker load`) under the same yes, and proves the copy by its layers and image config, because `save | load` keeps neither the digest nor the image id. The copy gets a launcher-local tag (`b70-local/<image>:<digest prefix>`) that later launches run, so Docker cannot quietly download the image again; a copy that does not match is removed. A copy that fails never becomes a download: the launch stops and offers `--pull` as the download it is. The question says "size unknown" when the registry cannot be asked, and a hung registry probe is remembered instead of making every request wait again.
 - **A card that drives the desktop is no longer the default launch card (F4).** The default for a single-card recipe is the first free B70 that does not drive the display; the desktop card is used only when it is the only free one. One choice in `hardware.default_launch_gpus` feeds the CLI default, the interactive picker, `/api/build` when no `gpus` are sent, and the app's preselected card — the two copies of the rule (in `cli.py` and `builders/common.py`) are now one. Found on a 2× B70 desktop: GPU 0 drove the desktop (5,213 MiB), `b70 launch inkling2-mini -e vllm -g 0` capped the budget at 0.81 but kept the 90,112-token context, and vLLM refused after 54 s (7.5 GiB KV needed, 4.07 GiB available); the same recipe on the free card loaded in 99 s.
 - **A launch on a display card says so before it starts.** When the desktop reserve leaves less VRAM than the recipe's own `gmu` budget, the plan warning, `b70` and the app name the desktop VRAM in use, say the recipe's context may not fit, and name the free card to use instead (`-g 1`). The step-down itself is unchanged, and an explicit `--ctx` is never lowered. Multi-card recipes are untouched.
 

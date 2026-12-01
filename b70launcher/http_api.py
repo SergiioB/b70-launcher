@@ -192,22 +192,24 @@ def _launch(cfg):
                                        owner_state=held.get('status') or '',
                                        free_gpus=free, model_id=cfg.get('model_id'), engine=built['engine'],
                                        path=cfg.get('custom_path')), id=built['rid']), 409
-    if (not cfg.get('pull') and not built['native'] and not built.get('docker_sock')
+    if (not cfg.get('pull') and not built['native']
             and built.get('effective_binary') and not built.get('image_hint')):
-        # never a surprise multi-GB pull: ask first (an isolated EXL3 dockerd
-        # is only up during the launch itself, so it is checked there)
+        # never a surprise multi-GB pull: ask first, with the numbers a yes
+        # commits to. The isolated EXL3 dockerd has its own store, so its
+        # socket is asked too — but only when it answers: before its first
+        # launch it is not running yet, and the launch starts it and asks the
+        # same question from the entry it creates.
+        isolated = bool(built.get('docker_sock'))
         try:
             present = runtime.image_present(built)
         except launch_errors.LaunchFailure as exc:
-            return launch_errors.error_body(exc, id=built['rid']), 409
-        if not present:
-            # the numbers a yes would commit to: the registry's own compressed
-            # size, the estimate unpacked, and what is free where it lands
-            facts = runtime.image_facts(built['effective_binary'])
-            return launch_errors.error_body(launch_errors.image_not_pulled(
-                built['effective_binary'], cfg.get('model_id') or cfg.get('model') or '', built['engine'],
-                path=cfg.get('custom_path'), facts=facts, target_sock=built.get('docker_sock') or ''),
-                id=built['rid']), 409
+            if not isolated or exc.code not in ('docker_daemon_down', 'docker_error'):
+                return launch_errors.error_body(exc, id=built['rid']), 409
+            present = None      # not up yet: the launch asks once it is
+        if present is False:
+            gate = runtime.image_gate(built, cfg.get('model_id') or cfg.get('model') or '',
+                                      built['engine'], path=cfg.get('custom_path'))
+            return launch_errors.error_body(gate, id=built['rid']), 409
     try:
         rid = runtime.launch(cfg, built)
     except launch_errors.LaunchFailure as exc:

@@ -1421,6 +1421,7 @@ async function poll(){if(S.polled)return;S.polled=true;
     for(const[id,d]of Object.entries(S.downloads)){const before=prevDl[id];
       if(before&&ACTIVE_DL.includes(before.state)&&d.state==='done')toast(`${d.model} downloaded${d.verified_files?`; ${d.verified_files} of ${d.files_total} files match their Hugging Face hashes`:''}. Launch it when the files are found.`);
       if(before&&ACTIVE_DL.includes(before.state)&&d.state==='error')toast(`${d.model} download stopped: ${d.error||'unknown error'}`);}
+    await askForMissingImage();
     $('version').textContent=`v${state.version}`;document.title=`B70 Launcher ${state.version}`;
     error('connection-error','');
     if(!S.model){await refreshScan();
@@ -1823,6 +1824,21 @@ async function viewAnswer(entry){const t=entry.test||{};
     ${t.reasoning?`<h3>Reasoning</h3><pre>${esc(t.reasoning)}</pre>`:''}
     <h3>Answer</h3><pre>${esc(t.answer)}</pre>`);}
 
+/* A launch that stopped because its engine image is not on this computer asks
+   here, with the same numbers a yes commits to: never a silent multi-GB pull.
+   The question comes from the entry (not from /api/launch) when the isolated
+   EXL3 daemon was not up yet, so the answer relaunches with the settings that
+   were accepted a moment ago and `pull: true`. */
+async function askForMissingImage(){const ask=S.pullAsk;if(!ask)return;
+  const entry=S.servers.find(e=>e.id===ask.rid);
+  if(!entry||entry.status==='running'){S.pullAsk=null;return;}
+  if(entry.status!=='exited'||entry.error_code!=='image_not_pulled')return;
+  S.pullAsk=null;
+  const verb=entry.copy_from!=null?'Copy':'Download';
+  if(!confirm(`${entry.error}\n\n${verb} the engine image now, then launch?`))return;
+  try{await api('/api/launch',ask.cfg);toast(`${verb} started`);}
+  catch(err){error('action-error',err.message);}}
+
 /* ---------- primary action flow ---------- */
 async function primaryAction(){if(S.request)return;error('action-error','');
   try{S.request=true;renderAction();
@@ -1837,6 +1853,10 @@ async function primaryAction(){if(S.request)return;error('action-error','');
         if(!confirm(`${d.error}\n\n${verb} the engine image now, then launch?`))throw err;
         result=await api('/api/launch',{...cfg(),pull:true});}
       if(result.error)throw new Error(result.error);
+      // an isolated EXL3 daemon is only up during a launch, so a missing image
+      // can only be asked about once the entry says so: poll() asks then, and
+      // relaunches with exactly the settings accepted here
+      if(result.id)S.pullAsk={rid:result.id,cfg:{...cfg(),pull:true}};
       toast('Launch started');await poll();}
     else if(S.action==='download'){const seq=S.selection;
       const plan=await api('/api/download',{model_id:S.model,engine:S.engine,confirm:false});
