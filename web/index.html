@@ -288,6 +288,10 @@ progress{display:block;width:100%;height:8px;accent-color:var(--link);margin-blo
 @keyframes slide{from{transform:translateX(-100%)}to{transform:translateX(340%)}}
 .fail{margin-block:2px 10px}
 .fail pre{margin:6px 0;padding:8px 10px;font-size:var(--caption);color:var(--muted);max-height:none}
+/* next steps of a failure the daemon described: the same lines the CLI prints */
+.next-steps{margin:4px 0 8px;padding-inline-start:18px;font-size:var(--small);color:var(--muted);
+  display:flex;flex-direction:column;gap:4px;max-width:90ch}
+.next-steps code,.error code{font-size:var(--caption);overflow-wrap:anywhere}
 .stats{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px;margin:0 0 10px}
 .stat{background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:6px 10px;min-width:0}
 .stat dt{font-size:var(--caption);color:var(--subtle)}
@@ -663,8 +667,19 @@ const fmt=n=>Number(n).toLocaleString('en-US');
 async function api(path,body){const options={headers:{'X-Launcher-Token':TOKEN}};
   if(body!==undefined){options.method='POST';options.headers['Content-Type']='application/json';options.body=JSON.stringify(body);}
   const response=await fetch(path,options);const data=await response.json();
-  if(!response.ok)throw new Error(data.error||`Launcher answered HTTP ${response.status}`);return data;}
+  if(!response.ok){const failure=new Error(data.error||`Launcher answered HTTP ${response.status}`);
+    failure.detail=data;throw failure;}  // detail carries the daemon's code/title/message/next steps
+  return data;}
 function error(id,text){$(id).textContent=text||'';$(id).hidden=!text;}
+/* A failure the daemon described (launch_errors): its title, its message, then each next
+   step — the same code/title/message/next step the CLI prints. */
+const cmdLine=s=>esc(s).replace(/`([^`]+)`/g,'<code>$1</code>');
+const nextSteps=f=>(f.error_next||[]).length?`<ul class="next-steps">${f.error_next.map(s=>`<li>${cmdLine(s)}</li>`).join('')}</ul>`:'';
+const failureHtml=(f,cls='error')=>`<p class="${cls}"><strong>${esc(f.error_title||'Launch failed')}</strong>${f.error?`<br>${esc(f.error)}`:''}</p>${nextSteps(f)}`;
+function showFailure(id,failure){const body=failure?.detail||failure||{};
+  const list=body.failures?.length?body.failures:(body.error_code?[body]:[]);
+  if(!list.length){error(id,body.error||failure?.message||'');return;}
+  $(id).innerHTML=list.map(f=>failureHtml(f)).join('');$(id).hidden=false;}
 function toast(text){$('toast').textContent=text;$('toast').hidden=false;clearTimeout(toast.timer);
   toast.timer=setTimeout(()=>$('toast').hidden=true,4000);}
 const model=()=>S.state?.recipes.models.find(m=>m.id===S.model);
@@ -1102,20 +1117,10 @@ function sessionStatus(e){if(e.status==='running')return['running','Ready','Serv
   if(e.status==='starting')return['starting',e.phase||'Starting','Loading; the endpoint is not accepting requests yet'];
   if(e.status==='exited')return['exited',`Exited${e.exitcode==null?'':' ('+e.exitcode+')'}`,'The engine process ended'];
   return['',e.status||'',''];}
-/* Honest first-load note per engine kind, shown until this machine has a
-   measured load of the recipe. Derived from what the engine does before its
-   first answer, not from a fabricated time. */
-const FIRST_LOAD_NOTES={
-  exl3:'First load compiles kernels: usually several minutes; later loads are faster.',
-  strata:'First load builds engine caches: usually several minutes; later loads are faster.',
-  'strata-hy4':'First load builds engine caches: usually several minutes; later loads are faster.',
-  xestrata:'First load builds engine caches: usually several minutes; later loads are faster.',
-  gguf:'First load compiles SYCL kernels: usually one to three minutes; later loads are faster.',
-  ovms:'First load builds the model cache: usually a few minutes; later loads are faster.'};
-function firstLoadNote(e){const k=String(e.kind||'');
-  if(k.startsWith('vllm'))return FIRST_LOAD_NOTES.exl3;
-  if(k.startsWith('gguf'))return FIRST_LOAD_NOTES.gguf;
-  return FIRST_LOAD_NOTES[k]||'First load of this engine: usually several minutes; later loads are faster.';}
+/* Honest first-load note per engine kind until this machine has a measured load
+   of the recipe. The daemon writes it (b70launcher/launch_errors.py). */
+const firstLoadNote=e=>e.first_load_note||'First load of this engine: usually several minutes; later loads are faster.';
+const pulling=e=>e.status==='starting'&&e.pull&&!e.pull.finished?e.pull:null;
 const nowS=()=>Date.now()/1000;
 const failedStart=e=>e.status==='exited'&&!e.ready_at;
 /* VRAM and watts for the session's cards: /api/power matched to preflight devices by PCI address. */
@@ -1136,15 +1141,21 @@ function agentRows(e){return Object.entries(e.clients||{}).filter(([,c])=>c&&typ
 function renderSessionLive(e){const box=$('session-live');if(!box)return;
   const exp=e.load_expected_s!=null?e.load_expected_s:null;const last=e.load_last_s!=null?e.load_last_s:null;
   const gpus=gpuStats(e).map(([k,v])=>[k,esc(v)]);const agents=agentRows(e);
-  const tail=S.tails[e.id]?.lines||[];
-  const sig=JSON.stringify([e.id,e.status,failedStart(e),exp,last,e.kind,gpus,e.tok_s,e.requests,e.tokens_in,e.tokens_out,agents,tail,e.error,e.exitcode]);
+  const tail=e.log_tail?.length?e.log_tail:(S.tails[e.id]?.lines||[]);  // the daemon's last meaningful lines
+  const pull=pulling(e);const slow=e.slow_load?e.slow_load.error:'';
+  const stopped=e.status==='exited'&&(failedStart(e)||e.error_title);
+  const sig=JSON.stringify([e.id,e.status,stopped,pull?[pull.label,pull.pct!=null]:null,exp,last,slow,e.kind,gpus,e.tok_s,e.requests,e.tokens_in,e.tokens_out,agents,tail,e.error,e.exitcode,e.error_title,e.error_next]);
   if(sig!==S.sig.live){S.sig.live=sig;
     if(e.status==='starting'){
+      const known=pull?pull.pct!=null:!!exp;
+      const name=pull?'Engine image download':'Model load progress';
       box.innerHTML=`<div class="load"><div class="load-line numbers"><span id="load-elapsed"></span><span id="load-usual"></span></div>
-        <div class="loadbar${exp?'':' unknown'}" id="load-bar" role="progressbar" aria-label="Model load progress"${exp?' aria-valuemin="0" aria-valuemax="100"':''}><i id="load-fill"></i></div></div>
-        ${statList(gpus)}`;}
-    else if(failedStart(e)){
-      box.innerHTML=`<div class="fail"><p class="error">Loading failed${e.exitcode==null?'':` (exit code ${esc(e.exitcode)})`}${e.error?`: ${esc(e.error)}`:'.'}</p>
+        <div class="loadbar${known?'':' unknown'}" id="load-bar" role="progressbar" aria-label="${name}"${known?' aria-valuemin="0" aria-valuemax="100"':''}><i id="load-fill"></i></div>
+        ${pull?`<p class="hint">${esc(pull.note||'')} <code>${esc(pull.label||pull.image||'')}</code>${pull.free_gb!=null?` · ${esc(pull.free_gb)} GiB free on Docker's disk`:''}</p>`:''}</div>
+        ${statList(gpus)}${slow?`<p class="hint wrap">${esc(slow)} You can keep waiting, or cancel the launch.</p>`:''}`;}
+    else if(stopped){
+      box.innerHTML=`<div class="fail"><p class="error"><strong>${esc(e.error_title||(failedStart(e)?'Loading failed':'The engine stopped'))}</strong>${e.exitcode==null?'':` <span class="meta">(exit code ${esc(e.exitcode)})</span>`}${e.error?`<br>${esc(e.error)}`:''}</p>
+        ${nextSteps(e)}
         ${tail.length?`<pre aria-label="Last log lines">${esc(tail.join('\n'))}</pre>`:''}
         <button type="button" id="session-logs">Logs</button></div>`;}
     else if(e.status==='running'){
@@ -1155,12 +1166,13 @@ function renderSessionLive(e){const box=$('session-live');if(!box)return;
           <table class="nums" aria-labelledby="agents-heading"><thead><tr><th scope="col">Agent</th><th scope="col">Requests</th><th scope="col">Tokens out</th></tr></thead>
           <tbody>${agents.map(([id,c])=>`<tr><td>${esc(clientLabel(id))}</td><td>${fmt(c.requests||0)}</td><td>${fmt(c.tokens_out||0)}</td></tr>`).join('')}</tbody></table></div>`:'');}
     else box.innerHTML='';}
-  if(e.status==='starting'){const t=nowS()-(e.launch_ts||e.started_at||nowS());
+  if(e.status==='starting'){const t=nowS()-(e.launch_ts||e.started_at||nowS());const pull=pulling(e);
     $('load-elapsed').textContent=`${elapsed(t)} elapsed`;
-    const usual=exp?(t>exp?`Usually about ${elapsed(exp)}; taking longer`:`Usually about ${elapsed(exp)}`):firstLoadNote(e);
-    $('load-usual').textContent=exp&&last!=null&&Math.round(last)!==Math.round(exp)?`${usual} · last load ${elapsed(last)}`:usual;
-    if(exp){const pct=Math.min(95,t/exp*100);$('load-fill').style.width=`${pct.toFixed(1)}%`;$('load-bar').setAttribute('aria-valuenow',Math.round(pct));}}}
-/* Last 3 log lines of a failed load: fetched once per log file, not on every poll. */
+    const usual=pull?(pull.detail||'asking Docker for the image'):exp?(t>exp?`Usually about ${elapsed(exp)}; taking longer`:`Usually about ${elapsed(exp)}`):firstLoadNote(e);
+    $('load-usual').textContent=!pull&&exp&&last!=null&&Math.round(last)!==Math.round(exp)?`${usual} · last load ${elapsed(last)}`:usual;
+    const pct=pull?(pull.pct!=null?pull.pct:null):(exp?Math.min(95,t/exp*100):null);
+    if(pct!=null){$('load-fill').style.width=`${pct.toFixed(1)}%`;$('load-bar').setAttribute('aria-valuenow',Math.round(pct));}}}
+/* Last log lines of a stopped engine when the daemon sent none: fetched once per log file. */
 async function fetchTail(e){S.tails[e.id]={key:e.log,lines:[]};
   try{const r=await api(`/api/logs?id=${encodeURIComponent(e.id)}`);
     if(S.tails[e.id]?.key!==e.log)return;
@@ -1168,7 +1180,7 @@ async function fetchTail(e){S.tails[e.id]={key:e.log,lines:[]};
   catch(ex){/* the Logs button still shows the full log */}}
 function renderSession(){const e=currentSession();const box=$('session');
   if(!e){box.hidden=true;S.sig.session='';S.sig.live='';renderOtherSessions();return;}
-  const failed=failedStart(e);
+  const failed=e.status==='exited'&&!e.log_tail?.length;
   if(failed&&(!S.tails[e.id]||S.tails[e.id].key!==e.log))fetchTail(e);
   const sig=JSON.stringify([e.id,e.status,e.phase,e.ready_at,e.client_open,e.test?.state,e.error,e.exitcode,e.endpoint,S.openFail[e.id]||'']);
   const[cls,label,desc]=sessionStatus(e);
@@ -1187,7 +1199,7 @@ function renderSession(){const e=currentSession();const box=$('session');
         <span class="status-pill ${cls}" title="${esc(desc)}"><span class="dot"></span>${esc(label)}</span>
         <span class="meta numbers" id="session-time"></span>
         <span class="spacer"></span>
-        <button type="button" class="danger" id="session-stop">${e.status==='starting'?'Cancel launch':'Stop session'}</button>
+        ${e.status==='exited'?'':`<button type="button" class="danger" id="session-stop">${e.status==='starting'?'Cancel launch':'Stop session'}</button>`}
       </div>
       <div id="session-live"></div>
       <div class="session-grid numbers">
@@ -1200,7 +1212,7 @@ function renderSession(){const e=currentSession();const box=$('session');
         <div class="kv"><dt>Context</dt><dd>${fmt(e.ctx)}${e.ctx_source?` <span class="meta">(${esc(e.ctx_source)})</span>`:''}</dd></div>
         ${e.quant?`<div class="kv"><dt>Quantization</dt><dd>${esc(e.quant)}${e.variant?' <span class="meta">(local variant)</span>':''}</dd></div>`:''}
       </div>
-      ${failed?'':`<div class="session-actions">
+      ${e.status==='exited'?'':`<div class="session-actions">
         <button type="button" id="session-test" ${e.status==='running'?'':'disabled'} title="Sends one prompt and checks the answer">Test prompt</button>
         <button type="button" id="session-logs">Logs</button>
       </div>
@@ -1344,6 +1356,8 @@ function showHardware(){const devices=deviceList();
     catch(ex){error('dialog-error',ex.message);}};}
 
 /* ---------- primary action ---------- */
+/* The blockers of a launch kind, each with the daemon's title and fix. */
+const blockerInfo=category=>S.state?.preflight?.blocker_info?.[category]||[];
 function renderAction(){const r=recipe();const button=$('primary');
   button.disabled=S.request;let text='Connecting',status='';S.action='';
   if(!r){button.disabled=true;}
@@ -1352,8 +1366,10 @@ function renderAction(){const r=recipe();const button=$('primary');
     const category=S.plan?.native?'native':r.kind==='exl3'?'exl3':'docker';
     const blockers=S.state?.preflight.blockers_by_kind?.[category]||[];
     const mt=match();
-    if(e?.status==='starting'){text='Loading model';const exp=e.load_expected_s;
-      status=`${e.phase||'Starting'} · ${elapsed(nowS()-(e.launch_ts||e.started_at||nowS()))}${exp?` of about ${elapsed(exp)}`:''}`;button.disabled=true;}
+    if(e?.status==='starting'){text='Loading model';const exp=e.load_expected_s;const pull=pulling(e);
+      const t=elapsed(nowS()-(e.launch_ts||e.started_at||nowS()));
+      status=pull?`Pulling engine image${pull.pct!=null?` ${pull.pct}%`:''} · ${t} · ${pull.detail||''}`
+        :`${e.phase||'Starting'} · ${t}${exp?` of about ${elapsed(exp)}`:''}${e.slow_load?' · slower than usual':''}`;button.disabled=true;}
     else if(e?.status==='running'){text=$('client').value==='none'?'Copy endpoint':`Open ${clientLabel($('client').value)}`;S.action='open';
       status=`Ready on ${e.endpoint}`;button.disabled=false;}
     else if(dl&&ACTIVE_DL.includes(dl.state)){text='Downloading';button.disabled=true;status=dlLine(dl);}
@@ -1369,9 +1385,11 @@ function renderAction(){const r=recipe();const button=$('primary');
       else{text='Choose model file';S.action='browse';status='No verified download for this recipe';}}
     else if(needsOf(model(),S.engine).length){text='Finish setup';S.action='needs';
       status=`Needs ${needsOf(model(),S.engine).map(n=>n.setting).join(', ')} before it can launch`;}
-    else if(blockers.length){text='Review setup';status=blockers.join(' ');S.action='setup';}
+    else if(blockers.length){text='Review setup';const info=blockerInfo(category);
+      status=info.map(f=>f.error_title).join(' · ')||blockers.join(' ');S.action='setup';}
     else if(!selected.length||selected.some(g=>deviceList()[g]?.busy)){text='No free GPU';button.disabled=true;
-      status='Selected card is in use';}
+      const held=selected.filter(g=>deviceList()[g]?.busy);const first=deviceList()[held[0]]||{};
+      status=`${gpuWord(held.length||1)} ${held.join(', ')||selected.join(', ')} in use${first.busy_by?` by ${first.busy_by}`:''}. Pick a free card.`;}
     else if(S.plan?.error){text='Launch blocked';status=S.plan.error;button.disabled=true;}
     else{text='Launch recipe';S.action='launch';
       status=`GPU ${selected.join(' + ')} · ${fmt(S.plan?.ctx ?? Number($('context').value))} ctx · port ${$('port').value}${
@@ -1831,12 +1849,13 @@ async function primaryAction(){if(S.request)return;error('action-error','');
       catch(openError){S.openFail[e.id]=openError.message;await poll();
         error('action-error',`The server is ready on ${e.endpoint}, but opening ${clientLabel($('client').value)} failed: ${openError.message}`);}}
     else if(S.action==='needs'){showSetup();}
-    else if(S.action==='setup'){openDialog('Check launch setup',`<p>${esc($('launch-status').textContent)}</p>
+    else if(S.action==='setup'){const info=blockerInfo(S.plan?.native?'native':recipe()?.kind==='exl3'?'exl3':'docker');
+      openDialog('Check launch setup',`${info.length?info.map(f=>failureHtml(f,'')).join('<hr>'):`<p>${esc($('launch-status').textContent)}</p>`}
       <p class="hint">The launcher does not change GPU drivers, access groups or power settings.</p>
       <pre>docker info\nls -l /dev/dri</pre>
       <a href="https://github.com/SergiioB/b70-launcher#requirements" target="_blank" rel="noopener">Read setup requirements</a>`);}
     else if(S.action==='browse'){showFolders();}}
-  catch(e){error('action-error',e.message);}
+  catch(e){showFailure('action-error',e);}
   finally{S.request=false;renderAction();}}
 
 /* ---------- events ---------- */
