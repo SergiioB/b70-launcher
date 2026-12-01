@@ -709,6 +709,12 @@ def test_prompt(cfg):
         choice = choices[0] if choices else {}
         msg = choice.get("message") or {}
         content = msg.get("content") or ""
+        # thinking markup in `content` means the engine has no reasoning parser:
+        # every client gets the reasoning as if it were the answer. A warning, not
+        # a failed check: the engine does answer, and engines nobody has checked
+        # live (OVMS, llama.cpp, EXL3 thinking models) must not start failing
+        # their launch because of it.
+        leaked = bool(re.search(r"</?think", content))
         reasoning = msg.get("reasoning_content") or msg.get("reasoning") or ""
         for match in re.finditer(r"<think>(.*?)</think>", content, re.S):
             reasoning += match.group(1)
@@ -719,6 +725,9 @@ def test_prompt(cfg):
         out.update(answer=content.strip(), reasoning=reasoning.strip(), finish_reason=choice.get("finish_reason"),
                    model=model, tokens=int((obj.get("usage") or {}).get("completion_tokens") or 0))
         out["ok"] = bool(out["answer"])
+        if leaked:
+            out["warning"] = ("The engine returns its reasoning inside the answer, so agents get "
+                              "it as text. The recipe needs a reasoning parser.")
         if not out["ok"]:
             out["error"] = "Engine returned reasoning without an answer." if reasoning else "Engine returned no answer text."
     except urllib.error.HTTPError as exc:

@@ -146,7 +146,8 @@
               "quantize_config.json"
             ]
           },
-          "recipe_ver": "2026-10-14",
+          "recipe_ver": "2026-12-01",
+          "reasoning_parser": "qwen3",
           "ver": "2026-10-07",
           "reasoning_effort_supported": true,
           "reasoning_effort_options": [
@@ -612,7 +613,8 @@
               "config.json"
             ]
           },
-          "recipe_ver": "2026-10-13",
+          "recipe_ver": "2026-12-01",
+          "reasoning_parser": "qwen3",
           "ver": "2026-10-07",
           "reasoning_effort_supported": true,
           "reasoning_effort_options": [
@@ -789,7 +791,8 @@
           "patches": [
             "patches/patch_xpu_grouped_topk_native_v2.py"
           ],
-          "recipe_ver": "2026-10-15.2",
+          "recipe_ver": "2026-12-01",
+          "reasoning_parser": "nemotron_v3",
           "ver": "2026-10-07",
           "dtype": "float16",
           "quantization": "gptq",
@@ -960,7 +963,8 @@
               "config.json"
             ]
           },
-          "recipe_ver": "2026-10-17",
+          "recipe_ver": "2026-12-01",
+          "reasoning_parser": "nemotron_v3",
           "ver": "2026-10-16",
           "perf_note": "Needs both patches: patch_vllm_worker_affinity.py and patch_xpu_moe_topk_pad.py (Bolt routes 9 experts per token; the XPU kernel has no TopK 9, so it pads to 10 with router weight 0). tp2-entry.sh applies them and checks the markers. Host networking with loopback pinning (CCL_KVS_IFACE=lo, FI_TCP_IFACE=lo, VLLM_HOST_IP=127.0.0.1); without it the two ranks hung at startup. Load time depends on disk; about 12-15 min on our USB SSD. For vision, put the image before the text. Not tested yet: LiLiCorr DFlash drafter, tool calling, video, concurrency beyond 4, task benchmarks beyond GSM8K 200.",
           "power": 180,
