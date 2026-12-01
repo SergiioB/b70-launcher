@@ -10,7 +10,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
-from . import builders, catalog, downloads, gateway, hardware, harness, paths, requestlog, runtime, scan, selfupdate, storage, telemetry
+from . import builders, catalog, downloads, gateway, hardware, harness, launch_errors, paths, requestlog, runtime, scan, selfupdate, storage, telemetry
 from .locks import LOCK
 
 API_TOKEN = ''
@@ -134,7 +134,7 @@ def _preview(cfg):
 def _launch(cfg):
     built = builders.build(cfg)
     if built.get('error'):
-        return built, 400
+        return built, 400  # build() attaches error_code/title/next step when it knows the cause
     if cfg.get('dry_run'):
         runtime.launch(cfg, built)
         built['harness_line'] = harness.harness_line(cfg, built)
@@ -145,19 +145,41 @@ def _launch(cfg):
     hardware.VRAM_CACHE.clear()
     check = runtime.preflight()
     category = 'native' if built['native'] else 'exl3' if built['kind'] == 'exl3' else 'docker'
-    blockers = check['blockers_by_kind'][category]
-    if blockers:
-        return {'error': '; '.join(blockers)}, 409
+    blocked = launch_errors.error_body(
+        (check.get('blocker_info') or {}).get(category) or check['blockers_by_kind'][category],
+        id=built['rid'])
+    if blocked.get('error_code'):
+        return blocked, 409
     if not built['detected']:
-        return {'error': 'Model not found. Download it or add its model folder.'}, 409
+        model_id = cfg.get('model_id') or cfg.get('model') or ''
+        recipe = ((catalog.find_model(model_id) or {}).get('recipes') or {}).get(built['engine']) or {}
+        return launch_errors.error_body(
+            launch_errors.model_missing(model_id, built['engine'], (recipe.get('download') or {}).get('repo')),
+            id=built['rid']), 409
     devices = check['devices']
+    free = [i for i, d in enumerate(devices) if d.get('b70') and d.get('accessible') and not d.get('busy')]
     for g in built['gpus']:
-        if g >= len(devices) or not devices[g].get('accessible') or not devices[g].get('b70'):
-            return {'error': 'Selected GPU is not an accessible Arc Pro B70.'}, 409
-        if devices[g].get('busy'):
-            return {'error': f'GPU {g} is in use: {devices[g].get("busy_by") or "unknown workload"}. Choose a free GPU.'}, 409
+        device = devices[g] if g < len(devices) else None
+        if device is None:
+            return launch_errors.error_body(launch_errors.gpu_missing(g, len(devices)), id=built['rid']), 409
+        if not device.get('b70'):
+            return launch_errors.error_body(launch_errors.gpu_not_b70(g, device.get('label')), id=built['rid']), 409
+        if not device.get('accessible'):
+            return launch_errors.error_body(launch_errors.gpu_no_access(g, device.get('render')), id=built['rid']), 409
+        if device.get('busy'):
+            with LOCK:
+                owner = next((e['id'] for e in runtime.RUNNING.values()
+                              if e.get('status') in runtime.LIVE_STATES and g in (e.get('gpus') or [])), '')
+            stop_id = next((f['id'] for f in check.get('foreign') or []
+                            if f.get('id') and g in (f.get('gpus') or [])), '')
+            return launch_errors.error_body(
+                launch_errors.gpu_busy(g, device.get('busy_by') or '', owner=owner, stop_id=stop_id,
+                                       free_gpus=free, model_id=cfg.get('model_id'), engine=built['engine'],
+                                       path=cfg.get('custom_path')), id=built['rid']), 409
     try:
         rid = runtime.launch(cfg, built)
+    except launch_errors.LaunchFailure as exc:
+        return launch_errors.error_body(exc, id=built['rid']), 409
     except ValueError as exc:
         return {'error': str(exc), 'id': built['rid']}, 409
     return {'id': rid, 'status': 'starting', 'harness_line': harness.harness_line(cfg, built),

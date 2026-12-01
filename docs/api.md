@@ -19,6 +19,7 @@ points, not implementation:
 | `catalog.py` | `recipes.json` + `settings.json` load, user overrides, remote recipe overlay, update check |
 | `scan.py` | disk scan, artifact detection/quant pinning, context resolution |
 | `hardware.py` | GPU preflight (device list, per-kind blockers, busy attribution), power/VRAM probes |
+| `launch_errors.py` | why a launch failed: one `LaunchFailure` per cause (code, title, message, next steps). Docker, port and GPU checks, engine-log classification, load-timeout wording, image-pull progress. `cli.py` and `web/index.html` render its fields and classify nothing themselves |
 | `downloads.py` | Hugging Face download plan / confirm / cancel / worker |
 | `builders/` | launch command construction: `common.py`, `ovms.py`, `vllm.py`, `llamacpp.py`, `exl3.py`, `strata.py` |
 | `runtime.py` | server state machine, launch/stop/adopt, snapshots, preflight entry point |
@@ -107,11 +108,37 @@ recipe snapshot — `quant`, `variant`, `found_name`, `custom`, `recipe_ver`,
 (true exactly when `status` is `running`, i.e. the endpoint answered
 `/v1/models`). These fields never change after launch: later catalog, scan
 or settings edits do not rewrite an existing session (`served_name` is the
-one exception — the engine reports it at first ready).
+one exception — the engine reports it at first ready). `image` is the container
+image the entry runs.
+
+A session that stopped says why: `error` (one plain sentence), `error_code`,
+`error_title`, `error_next` (the fix steps), `exitcode` and `log_tail` (the last
+meaningful lines of its log, at most 8). The cause is only named when the exit status
+or an exact log line shows it: `oom` (`memory` is `gpu`, `system` or `unknown`),
+`engine_killed` (signal 9), `engine_crash`, `bad_flag`, `file_missing`,
+`file_permission`, `gpu_unavailable`, `port_in_use`, `docker_error`,
+`docker_gpu_runtime`, `docker_permission`, `docker_daemon_down`. Anything else is
+`engine_exited` (`engine_stopped` once the engine had been serving) with the tail and
+`b70 logs <id>`. While a container image is being downloaded on a first launch the
+entry is `starting` with `phase` `pulling image` and
+`pull: {image, label, note, pct, layers_done, layers_total, detail, started, finished, free_gb}`
+(`pct` is null until Docker reports progress). `first_load_note` is the engine kind's
+first-load sentence, and `slow_load` — the same four fields, code `load_slow` — is
+present once a load is well past its usual time.
 Preflight is cached for 10 s (`hardware.PREFLIGHT_CACHE`); `runtime.preflight()`
 re-runs `enrich_busy` on top so the `busy`/`busy_by` fields are current. A B70 is
 identified by PCI ID `8086:e223`, from any board partner (the subsystem ID only
 names the board vendor: Intel reference `8086:1701`, ASRock `1849:6025`, …).
+
+`preflight.blockers` is a list of sentences, one per problem; `preflight.blocker_info`
+holds the same blockers per launch kind (`native`, `docker`, `exl3`) and as `all`, each
+as `{error_code, error_title, error, error_next, …}` — a stable code, a short title,
+the sentence and the fix steps (`b70launcher/launch_errors.py`). At most one GPU
+blocker is reported: `gpu_none` (no render node), `gpu_not_b70` (no card with PCI ID
+`8086:e223`), `gpu_no_access` (a B70 this user cannot open). Docker blockers are
+`docker_missing`, `docker_daemon_down`, `docker_remote` (`DOCKER_HOST`/`DOCKER_CONTEXT`
+set) and `docker_permission`, whose message names the group that owns the socket
+(`socket`, `group` in the details).
 
 Each `preflight.devices[]` entry carries `pcie: {gen, width, gt_s, max_gen,
 max_width, gbps, source, detected}`. `gen`/`width` are the link the card
@@ -396,7 +423,9 @@ or `{"error", "warnings"}` (unknown model+engine, unknown recipe kind, or a
 rogue `models_dir`). `effective_binary` is the
 native binary when one is used, else the recipe image. `image_hint` is how to
 get a missing image that is built locally rather than pulled (Strata), else
-`""`; a launch whose image is missing reports it instead of `docker pull`. `ctx_source` is
+`""`; a launch refuses with it instead of pulling. A build refusal carries
+`error` plus `error_code` (`build_error`, `recipe_hold`, `gpu_missing`),
+`error_title` and `error_next`. `ctx_source` is
 `"config.json on disk"`, the recipe's `ctx_note`, or the built-in default label
 for that recipe kind. A recipe with `operator_hold` set only warns here; a real
 launch is refused.
@@ -406,17 +435,29 @@ launch is refused.
 Builds and (unless `dry_run`) starts the engine. `id` = `<model_id>-<engine>-<port>`
 (sanitized), i.e. `rid`.
 
-- Build error → `400 {"error"}` — including a recipe on `operator_hold`, which
-  only warns in the dry-run/plan path.
+- Build error → `400` with the build's `error` and its `error_code` /
+  `error_title` / `error_next` — including a recipe on `operator_hold`
+  (`recipe_hold`), which only warns in the dry-run/plan path.
 - `dry_run` → `200 {"id", "harness_line", "cmd", "warnings", ...}` plus the
-  build fields above; nothing is spawned, and an occupied port only adds a warning.
-- Preflight blockers for this launch kind → `409 {"error"}`; a not-detected
-  artifact → `409`; a selected GPU that is not an accessible B70 or that is
-  already in use → `409`.
-- `runtime.launch()` refusals → `409 {"error", "id"}`: the rid is already live,
-  the port is reserved by another launch or already bound, or a selected GPU is
-  held by another tracked server.
+  build fields above; nothing is spawned, and an occupied port only adds a warning
+  that names what holds it and the next free port.
+- Preflight blockers for this launch kind → `409` with every blocker's code,
+  title and fix; a not-detected artifact → `409` (`model_missing`, with the
+  download command); a selected GPU that does not exist, is not a B70, cannot be
+  opened by this user or is busy → `409` (`gpu_missing`, `gpu_not_b70`,
+  `gpu_no_access`, `gpu_busy` — naming what holds the card and a free card).
+- `runtime.launch()` refusals → `409`: `already_running`, `port_in_use` (by
+  which process or launcher server, with `suggested_port`), `gpu_busy` (a
+  selected GPU is held by another tracked server).
 - Success → `{"id", "status": "starting", "harness_line"}`.
+
+Every refusal has one shape:
+`{"error", "error_code", "error_title", "error_next": [...], "failures": [...], "id"}`.
+With a single cause its fields are at the top level; with several (for example no
+B70 and no Docker access) `error_code` is `blocked` and `failures` lists each
+`{error_code, error_title, error, error_next}`. `error` stays the joined sentences
+for callers that read only it. The CLI and the app render these four fields
+unchanged.
 
 Real-launch side effects: an attached `docker run --rm` whose output streams into
 the server log (or a native `llama_bin` process when the recipe/settings
@@ -426,8 +467,15 @@ selected cards' render/card nodes and their `/dev/dri/by-path` links. The log fi
 (writes `~/.pi/agent/models.json`, `~/.omp/agent/models.yml`,
 `~/.factory/settings.json` when those files exist), and `servers-state.json`
 persistence. EXL3 recipes start their isolated containerd/dockerd first
-(`exl3_stack.ensure_exl3_stack`, `sudo -n`, never deletes daemon state). Engines
-always publish on `127.0.0.1` only.
+(`exl3_stack.ensure_exl3_stack`, `sudo -n`, never deletes daemon state; a failure
+is `sudo_required` or `exl3_stack`). When the recipe's image is not on the
+computer, the launch first runs `docker pull` on the pinned reference — never a
+different digest — streams Docker's output into the server log and its progress
+onto the entry (`pull`), and refuses with `docker_*`, `disk_full`, `network`,
+`image_not_found`, `image_auth` or `image_rate_limited` when that fails. `POST
+/api/stop` cancels a running download. An image that is built locally (Strata,
+`image_hint`) is not pulled: the launch stops as `image_missing` with the hint.
+Engines always publish on `127.0.0.1` only.
 
 ### `POST /api/download`
 

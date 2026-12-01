@@ -16,7 +16,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import catalog
+from . import catalog, launch_errors
 from .paths import IS_WIN
 
 PREFLIGHT_CACHE = {"data": None, "ts": 0.0}
@@ -46,10 +46,7 @@ def _read_int(path):
 
 
 def default_docker_sock():
-    socket_path = Path(os.environ.get("XDG_RUNTIME_DIR", "/run/user/" + str(os.getuid())) + "/docker.sock")
-    if not socket_path.exists():
-        socket_path = Path("/var/run/docker.sock")
-    return socket_path
+    return launch_errors.default_docker_sock(os.environ)
 
 
 def recipe_sockets():
@@ -64,18 +61,10 @@ def recipe_sockets():
 
 
 def _docker_blockers():
-    out = []
-    if not shutil.which("docker"):
-        out.append("Docker CLI missing; install Docker and a supported GPU runtime.")
-    if os.environ.get("DOCKER_HOST") or os.environ.get("DOCKER_CONTEXT"):
-        out.append("Docker remote context/environment configured; only a local Docker socket is supported.")
-    socket_path = default_docker_sock()
-    try:
-        if not socket_path.exists() or not os.access(socket_path, os.R_OK | os.W_OK):
-            out.append("Local Docker socket unavailable or inaccessible.")
-    except OSError:
-        out.append("Local Docker socket unavailable or inaccessible.")
-    return out
+    """Local Docker problems as launch_errors.LaunchFailure objects (missing
+    command, remote context, daemon down, socket refuses this user). Empty
+    means a container can be started."""
+    return launch_errors.docker_problems(sock=default_docker_sock())
 
 
 # ----------------------------------------------------------------- PCIe link
@@ -276,8 +265,11 @@ def hardware_preflight(sysfs_root=None, clients=None):
         return PREFLIGHT_CACHE["data"]
     devices = []
     if IS_WIN:
-        result = {"devices": devices, "blockers": ["Windows GPU execution is not validated; use a supported Linux host."],
-                  "notes": [], "profile": {"b70_count": 0, "cards": []}}
+        result = {"devices": devices,
+                  "blockers": ["Windows GPU execution is not validated; use a supported Linux host."],
+                  "blockers_by_kind": {k: ["Windows GPU execution is not validated; use a supported Linux host."]
+                                       for k in ("native", "docker", "exl3")},
+                  "blocker_info": {}, "notes": [], "profile": {"b70_count": 0, "cards": []}}
         if caching:
             PREFLIGHT_CACHE.update({"data": result, "ts": now})
         return result
@@ -345,13 +337,8 @@ def hardware_preflight(sysfs_root=None, clients=None):
                             "pcie": pcie_link(pci, sysfs_root=sysfs_root)})
         except (OSError, subprocess.TimeoutExpired):
             continue
-    gpu_blockers = []
-    if not devices:
-        gpu_blockers.append("No DRM render nodes found; install a working Intel GPU driver.")
-    if not any(d["b70"] for d in devices):
-        gpu_blockers.append("No Arc Pro B70 identified by PCI ID 8086:e223; other Intel GPUs are unvalidated.")
-    if not any(d["b70"] and d["accessible"] for d in devices):
-        gpu_blockers.append("No accessible Arc Pro B70 render node; check the render/video group.")
+    # one GPU blocker at most: no card, no B70, or a B70 this user cannot open
+    gpu_blockers = launch_errors.gpu_blockers(devices)
     docker_blockers = _docker_blockers()
     b70s = [d for d in devices if d["b70"] and d["accessible"]]
     profile = {"b70_count": len(b70s), "cards": [
@@ -361,8 +348,12 @@ def hardware_preflight(sysfs_root=None, clients=None):
          "usable_vram_mib": d["usable_vram_mib"]}
         for d in devices]}
     blockers = gpu_blockers + docker_blockers
-    result = {"devices": devices, "blockers": blockers,
-              "blockers_by_kind": blockers_by_kind(gpu_blockers, docker_blockers),
+    by_kind = blockers_by_kind(gpu_blockers, docker_blockers)
+    result = {"devices": devices, "blockers": [str(b) for b in blockers],
+              "blockers_by_kind": {k: [str(b) for b in v] for k, v in by_kind.items()},
+              # the same blockers with code, title and fix (launch_errors.LaunchFailure.as_dict)
+              "blocker_info": dict({k: [b.as_dict() for b in v] for k, v in by_kind.items()},
+                                   all=[b.as_dict() for b in blockers]),
               "notes": ["GPU container compatibility and model fit are not proven by this preflight."],
               "profile": profile,
               "default": best_default(b70s, devices)}
@@ -371,20 +362,33 @@ def hardware_preflight(sysfs_root=None, clients=None):
     return result
 
 
+CLI_CODES = frozenset(("docker_missing",))
+SOCKET_CODES = frozenset(("docker_daemon_down", "docker_permission", "docker_remote"))
+
+
+def _code_of(blocker):
+    if isinstance(blocker, launch_errors.LaunchFailure):
+        return blocker.code
+    # plain strings from an older caller: keep the prefixes they used before
+    if blocker.startswith("Docker CLI missing"):
+        return "docker_missing"
+    if blocker.startswith("Local Docker socket") or blocker.startswith("Docker remote context"):
+        return "docker_permission"
+    return "gpu"
+
+
 def blockers_by_kind(gpu_blockers=(), docker_blockers=()):
-    """Per-kind launch blockers (audit M9).
+    """Per-kind launch blockers (audit M9), as the objects given in.
 
     native : GPU only (a llama_bin process needs no docker at all)
     docker : GPU + docker CLI + the default local socket
     exl3   : GPU + docker CLI (its own isolated socket is auto-started on
              launch, so the default socket is irrelevant)"""
     gpu_blockers = list(gpu_blockers)
-    docker_blockers = list(docker_blockers)
-    cli_missing = [b for b in docker_blockers if b.startswith("Docker CLI missing")]
-    default_sock = [b for b in docker_blockers if b.startswith("Local Docker socket")
-                    or b.startswith("Docker remote context")]
+    cli_missing = [b for b in docker_blockers if _code_of(b) in CLI_CODES]
+    default_sock = [b for b in docker_blockers if _code_of(b) in SOCKET_CODES]
     return {
-        "native": list(gpu_blockers),
+        "native": gpu_blockers,
         "docker": gpu_blockers + cli_missing + default_sock,
         "exl3": gpu_blockers + cli_missing,
     }

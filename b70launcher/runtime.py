@@ -13,9 +13,12 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from . import catalog, hardware, paths
+from . import catalog, hardware, launch_errors, paths
 from .builders.common import rid_for
 from .locks import LOCK, STATE_LOCK
+
+LaunchFailure = launch_errors.LaunchFailure
+PULL_UPDATE_S = 0.25  # min seconds between progress updates of an image pull
 
 RUNNING = {}
 TRANSIENT_PROCS = []
@@ -116,6 +119,41 @@ def port_free(port):
         return False
 
 
+def _live_entries():
+    """Snapshot of the tracked servers that still hold a port or a card."""
+    with LOCK:
+        return [dict(e) for e in RUNNING.values()
+                if e.get("status") in LIVE_STATES | {"stopping", "stop_failed"}]
+
+
+def port_failure(port, cfg):
+    """Why port ``port`` cannot be used, by what, and the next free one."""
+    live = _live_entries()
+    holder = next((e for e in live if e.get("port") == port), None)
+    serving = holder if holder and holder.get("status") == "running" else None
+    loading = holder if holder and holder is not serving else None
+    owner = None if holder else launch_errors.port_owner(port)
+    suggested = launch_errors.next_free_port(
+        port, port_free, [e.get("port") for e in live])
+    return launch_errors.port_failure(
+        port, holder=serving, loading=loading, owner=owner, suggested=suggested,
+        model_id=cfg.get("model_id") or cfg.get("model"), engine=cfg.get("engine"),
+        path=cfg.get("custom_path"))
+
+
+def gpu_failure(gpus, cfg):
+    """Another tracked server holds one of ``gpus``: name it and the free cards."""
+    live = _live_entries()
+    held_by = next((e for e in live if any(g in (e.get("gpus") or []) for g in gpus)), None)
+    if not held_by:
+        return None
+    gpu = next(g for g in gpus if g in (held_by.get("gpus") or []))
+    # the preflight named the free cards before this point; here they are not known
+    return launch_errors.gpu_busy(gpu, owner=held_by.get("id"), free_gpus=None,
+                                  model_id=cfg.get("model_id") or cfg.get("model"),
+                                  engine=cfg.get("engine"), path=cfg.get("custom_path"))
+
+
 def persist_state():
     with LOCK:
         snap = {rid: {k: v for k, v in e.items() if k not in ("proc", "log_proc") and not k.startswith("_")}
@@ -162,17 +200,40 @@ def preflight():
                                 [e.get("pid") for e in live if e.get("native")])
 
 
+def built_failure(built):
+    """The LaunchFailure a build result carries, or a plain ValueError for a
+    build error that has no code."""
+    if built.get("error_code"):
+        return LaunchFailure(built["error_code"], built.get("error"), built.get("error_next") or (),
+                             built.get("error_title"), model_id=built.get("model_id") or None)
+    return ValueError(built.get("error") or "build failed")
+
+
 def launch(cfg, built):
     rid = built.get("rid") or rid_for(cfg)
     if cfg.get("dry_run"):
         if not port_free(cfg.get("port") or 8000):
-            built.setdefault("warnings", []).append("Port is in use; choose another port before launching.")
+            problem = port_failure(cfg.get("port") or 8000, cfg)
+            built.setdefault("warnings", []).append(problem.message + (
+                f" The next free port is {problem.details['suggested_port']}." if
+                problem.details.get("suggested_port") else " Choose another port before launching."))
         return rid
     if built.get("error"):
-        raise ValueError(built["error"])
+        raise built_failure(built)
     port = int(cfg.get("port") or 8000)
-    if not port_free(port):
-        raise ValueError(f"Port {port} is already in use. Choose another port.")
+    live = _live_entries()
+    old = next((e for e in live if e.get("id") == rid), None)
+    if old:
+        raise LaunchFailure(
+            "already_running", f"{rid} is already {old.get('status')} on port {old.get('port')}.",
+            [f"Follow it: `b70 logs {rid} -f`." if old.get("status") != "running" else
+             f"Open it: `b70 open {old.get('port')}`.", f"Or stop it first: `b70 stop {rid}`."],
+            id=rid)
+    if any(e.get("port") == port for e in live) or not port_free(port):
+        raise port_failure(port, cfg)
+    held = gpu_failure(built["gpus"], cfg)
+    if held:
+        raise held
     log = paths.LOGDIR / f"{rid}-{time.time_ns()}.log"
     entry = {"id": rid, "model_id": cfg.get("model_id") or cfg.get("model"),
              "model": built["model_name"], "model_name": built["model_name"],
@@ -185,6 +246,8 @@ def launch(cfg, built):
              "client": cfg.get("harness") or catalog.SETTINGS.get("open_with", "pi"),
              "cname": built.get("cname", ""), "docker_sock": built.get("docker_sock", ""),
              "native": built["native"], "endpoint": built["endpoint"], "port": port,
+             "image": "" if built["native"] else built.get("effective_binary") or "",
+             "image_hint": built.get("image_hint") or "",
              "cmd": built["cmd"], "log": str(log), "started": time.strftime("%Y-%m-%d %H:%M:%S"),
              "started_at": time.time(), "launch_ts": time.time(), "ready_at": None,
              "status": "starting", "phase": "starting process", "exitcode": None,
@@ -195,58 +258,296 @@ def launch(cfg, built):
     # rewrite what an existing session is. Only served_name is refreshed, by
     # the engine itself, when the endpoint first answers.
     with LOCK:
-        old = RUNNING.get(rid)
-        if old and old.get("status") in LIVE_STATES | {"stopping", "stop_failed"}:
-            raise ValueError("already running")
-        if any(e.get("port") == port and e.get("status") in LIVE_STATES | {"stopping"}
-               for e in RUNNING.values()):
-            raise ValueError(f"Port {port} is reserved by another launch.")
-        if any(e.get("status") in LIVE_STATES | {"stopping", "stop_failed"}
-               and any(g in e.get("gpus", ()) for g in entry["gpus"])
-               for e in RUNNING.values()):
-            raise ValueError("Selected GPU is reserved by another launcher server.")
+        # re-check under the lock: two launches racing for the same port or
+        # card both passed the checks above; the loser sees the winner here
+        racers = [e for e in RUNNING.values()
+                  if e.get("status") in LIVE_STATES | {"stopping", "stop_failed"}]
+        if any(e.get("id") == rid for e in racers):
+            raise LaunchFailure("already_running", f"{rid} is already starting.",
+                                [f"Follow it: `b70 logs {rid} -f`.", f"Or stop it: `b70 stop {rid}`."],
+                                id=rid)
+        if any(e.get("port") == port for e in racers):
+            raise port_failure(port, cfg)
+        if any(any(g in e.get("gpus", ()) for g in entry["gpus"]) for e in racers):
+            raise gpu_failure(entry["gpus"], cfg) or ValueError("Selected GPU is reserved.")
         RUNNING[rid] = entry
     persist_state()
     threading.Thread(target=_start, args=(entry, built), daemon=True).start()
     return rid
 
 
+def _failure_fields(failure, entry=None):
+    """Entry fields for a failure: message, code, title, steps, then the
+    details (never overwriting an identity field of an existing entry)."""
+    fields = {"error": failure.message, "error_code": failure.code,
+              "error_title": failure.title, "error_next": list(failure.next_step)}
+    for key, value in failure.details.items():
+        if entry is None or key not in entry or key == "exitcode":
+            fields[key] = value
+    return fields
+
+
+def _mark_failed(entry, failure, exitcode=1):
+    """Record why a launch stopped: the failure's fields go on the entry and
+    one line into its log."""
+    with LOCK:
+        if entry["status"] != "starting":
+            return
+        entry.update(_failure_fields(failure, entry), status="exited", exitcode=exitcode,
+                     phase="process exited")
+    try:
+        with open(entry["log"], "ab") as log:
+            log.write((f"Launch failed: {failure.message}\n").encode())
+    except OSError:
+        pass
+    persist_state()
+
+
+def _read_log(path, limit=launch_errors.LOG_READ_BYTES):
+    """The last ``limit`` bytes of a log file, or ''."""
+    try:
+        with open(path, "rb") as stream:
+            stream.seek(0, 2)
+            stream.seek(max(0, stream.tell() - limit))
+            return stream.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def _downloadable(entry):
+    model = catalog.find_model(entry.get("model_id") or "")
+    recipe = (model or {}).get("recipes", {}).get(entry.get("engine") or "") or {}
+    return bool((recipe.get("download") or {}).get("repo"))
+
+
+def classify_stopped(entry, exitcode):
+    """Why a live engine stopped, from its exit status and log (launch_errors).
+    Only called for an entry that has no failure recorded yet."""
+    cmd = entry.get("cmd") or ""
+    failure = launch_errors.classify_exit(
+        exitcode, _read_log(entry.get("log", "")), native=bool(entry.get("native")),
+        model_id=entry.get("model_id"), engine=entry.get("engine"), ctx=entry.get("ctx"),
+        port=entry.get("port"), downloadable=_downloadable(entry),
+        while_loading=entry.get("ready_at") is None, rid=entry.get("id") or "",
+        image=entry.get("image"), skip=len(cmd.encode()) + 1 if cmd else 0)
+    with LOCK:
+        if entry["status"] == "exited" and not entry.get("error_code"):
+            entry.update(_failure_fields(failure, entry))
+    return failure
+
+
+def _docker_free_gb(sock):
+    """Free space on the disk Docker stores images on, or None."""
+    try:
+        res = subprocess.run(docker_cmd(sock) + ["info", "--format", "{{.DockerRootDir}}"],
+                             capture_output=True, text=True, timeout=10)
+        root = res.stdout.strip()
+        if res.returncode or not root:
+            return None
+        return round(shutil.disk_usage(root).free / 1073741824, 1)
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+
+
+def _pull_image(entry, image):
+    """`docker pull` the pinned image, streaming its output into the engine
+    log and its progress onto ``entry['pull']``. Raises a LaunchFailure when
+    the pull fails; returns early when the launch was stopped meanwhile."""
+    sock = entry["docker_sock"]
+    free_gb = _docker_free_gb(sock)  # asks Docker: outside the lock
+    with LOCK:
+        if entry["status"] != "starting":
+            return False
+        entry["phase"] = "pulling image"
+        entry["pull"] = {"image": image, "label": launch_errors.short_image(image),
+                         "note": launch_errors.PULL_NOTE, "pct": None,
+                         "layers_done": 0, "layers_total": 0, "detail": "asking Docker for the image",
+                         "started": time.time(), "finished": None, "free_gb": free_gb}
+    progress = launch_errors.PullProgress(image)
+    rc = None
+    with open(entry["log"], "ab") as log:
+        log.write((f"Pulling engine image {image}: not on this computer yet, and the first "
+                   "launch of a recipe downloads it.\n").encode())
+        log.flush()
+        try:
+            proc = subprocess.Popen(docker_cmd(sock) + ["pull", image], stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, cwd=paths.HERE, start_new_session=True)
+        except OSError as exc:
+            raise _spawn_failure(exc, ["docker"]) from exc
+        with LOCK:
+            entry["_pull"] = {"proc": proc}
+        try:
+            pending = bytearray()
+            last = 0.0
+
+            def publish(force=False):
+                nonlocal last
+                now = time.monotonic()
+                if not force and now - last < PULL_UPDATE_S:
+                    return
+                last = now
+                with LOCK:
+                    if entry["status"] == "starting":
+                        entry["pull"].update(progress.as_dict())
+
+            # read1: return as soon as any bytes arrive, so sparse progress lines show at once
+            for chunk in iter(lambda: proc.stdout.read1(4096), b""):
+                pending += chunk
+                # docker redraws progress with carriage returns; keep one line per frame
+                frames = re.split(rb"[\r\n]", bytes(pending))
+                pending = bytearray(frames.pop())
+                for frame in frames:
+                    line = frame.decode("utf-8", "replace").strip()
+                    if line:
+                        log.write((line[:400] + "\n").encode())
+                        progress.line(line[:400])
+                publish()
+            if pending.strip():
+                log.write(bytes(pending).rstrip() + b"\n")
+                progress.line(pending.decode("utf-8", "replace").strip()[:400])
+            rc = proc.wait()
+            publish(force=True)
+        finally:
+            if rc is None and proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+            proc.stdout.close()
+            with LOCK:
+                entry.pop("_pull", None)
+                if entry.get("pull"):
+                    entry["pull"].update(finished=time.time(), detail=progress.detail)
+                    if entry["status"] == "starting":
+                        entry["phase"] = "starting process"
+    with LOCK:
+        stopped = entry["status"] != "starting"
+    if stopped:
+        return False
+    if rc:
+        raise launch_errors.classify_docker("\n".join(progress.lines), image=image) or \
+            LaunchFailure("docker_error", f"Docker could not download the engine image "
+                          f"{launch_errors.short_image(image)}.",
+                          ["Run it by hand to see the full error: "
+                           f"`docker{' -H unix://' + sock if sock else ''} pull {image}`.",
+                           "Check Docker: `docker info`."], image=image, exitcode=rc,
+                          log_tail=launch_errors.log_tail("\n".join(progress.lines)))
+    return True
+
+
+def _spawn_failure(exc, argv):
+    """A LaunchFailure for the OSError Popen raised for ``argv``."""
+    if isinstance(exc, FileNotFoundError):
+        if argv[0] == "docker":
+            return launch_errors.docker_missing()
+        return LaunchFailure("file_missing", f"The engine program {argv[0]} was not found.",
+                             ["Check the path of the engine binary in the recipe or in "
+                              "settings (`llama_bin`), then launch again."])
+    if isinstance(exc, PermissionError):
+        return LaunchFailure("file_permission", f"The engine program {argv[0]} cannot be run "
+                             f"by this user ({exc.strerror}).",
+                             ["Check that the file exists and that this user may run it "
+                             "(`ls -l`)."])
+    return LaunchFailure("start_failed", f"The engine could not be started: {exc.strerror or exc}.")
+
+
+def _exl3_failure(exc):
+    text = str(exc)
+    low = text.lower()
+    if "password is required" in low or "a terminal is required" in low or "sudo" in low:
+        return LaunchFailure(
+            "sudo_required",
+            "EXL3 starts its own Docker daemon with sudo, and sudo would not run without a "
+            "password.",
+            ["Let this user run the EXL3 daemon commands without a password (the README section "
+             "on the EXL3 XPU engine says which), or launch another engine.",
+             "Try it: `sudo -n true`."])
+    return LaunchFailure(
+        "exl3_stack", text,
+        ["Read the daemon's own log: `exl3-stack.log` in the launcher logs folder.",
+         "Its state was left unchanged; nothing was removed."])
+
+
+def _text(value):
+    return value if isinstance(value, str) else ""
+
+
+def _ensure_image(entry, built):
+    """The engine image is local, or pull it now with visible progress. An
+    image that is built on this computer (Strata: ``image_hint``) is never
+    pulled: it is refused with its build hint."""
+    image = built.get("effective_binary")
+    if not image:
+        return
+    sock = entry["docker_sock"]
+    try:
+        found = subprocess.run(docker_cmd(sock) + ["image", "inspect", "--format", "{{.Id}}", image],
+                               capture_output=True, text=True, timeout=15)
+    except FileNotFoundError as exc:
+        raise launch_errors.docker_missing() from exc
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise LaunchFailure(
+            "docker_error", f"Docker did not answer when asked about "
+                          f"{launch_errors.short_image(image)}.",
+            ["Check Docker: `docker info`.", f"Read the full log: `b70 logs {entry['id']}`."],
+            image=image) from exc
+    if found.returncode == 0:
+        return
+    stderr = _text(found.stderr)
+    if "No such image" not in stderr and "not found" not in stderr.lower() \
+            and "reference does not exist" not in stderr:
+        # not a missing image: unreachable daemon, no permission, bad reference …
+        docker = launch_errors.classify_docker(stderr, image=image)
+        if docker is not None:
+            raise docker
+    if built.get("image_hint"):
+        # built here, never pulled (Strata): refuse with the build hint
+        raise LaunchFailure(
+            "image_missing",
+            f"Engine image is not on this machine: {image}. {built['image_hint']}",
+            [built["image_hint"]], image=image)
+    _pull_image(entry, image)
+
+
 def _start(entry, built):
     try:
+        with LOCK:
+            if entry["status"] != "starting":
+                return
+            with open(entry["log"], "ab") as log:
+                log.write((built["cmd"] + "\n").encode())
         if built["kind"] == "exl3":
             from .exl3_stack import ensure_exl3_stack
             entry["phase"] = "starting EXL3 Docker daemon"
-            ensure_exl3_stack(entry["docker_sock"])
-        image = "" if built.get("native") else built.get("effective_binary")
-        if image:
-            found = subprocess.run(docker_cmd(entry["docker_sock"]) + ["image", "inspect", image],
-                                   capture_output=True, text=True, timeout=15)
-            if found.returncode:
-                # `docker run` would start a multi-GB pull with no disk-space check;
-                # a locally built image (Strata) carries its own build hint
-                raise RuntimeError(f"Engine image is not on this machine: {image}. " + (
-                    built.get("image_hint") or f"Check free disk space, then run: docker pull {image}"))
+            try:
+                ensure_exl3_stack(entry["docker_sock"])
+            except LaunchFailure:
+                raise
+            except Exception as exc:
+                raise _exl3_failure(exc) from exc
+        if not built.get("native"):
+            _ensure_image(entry, built)
+            if entry["status"] != "starting":
+                with open(entry["log"], "ab") as log:
+                    log.write(b"Launch stopped before the engine started.\n")
+                return
         env = dict(os.environ)
         env.update(built.get("env") or {})
         with LOCK:
             if entry["status"] != "starting":
                 return
             with open(entry["log"], "ab") as log:
-                log.write((built["cmd"] + "\n").encode())
-                log.flush()
-                entry["proc"] = subprocess.Popen(built["tokens"], env=env, stdout=log,
-                                                  stderr=subprocess.STDOUT, cwd=paths.HERE,
-                                                  start_new_session=True)
-                entry["pid"] = entry["proc"].pid
+                try:
+                    entry["proc"] = subprocess.Popen(built["tokens"], env=env, stdout=log,
+                                                      stderr=subprocess.STDOUT, cwd=paths.HERE,
+                                                      start_new_session=True)
+                except OSError as exc:
+                    raise _spawn_failure(exc, built["tokens"]) from exc
+            entry["pid"] = entry["proc"].pid
             entry["phase"] = "loading weights"
         persist_state()
-    except Exception as exc:
-        with LOCK:
-            if entry["status"] == "starting":
-                entry.update(status="exited", exitcode=1, error=str(exc))
-        with open(entry["log"], "ab") as log:
-            log.write((f"Launch failed: {exc}\n").encode())
-        persist_state()
+    except LaunchFailure as failure:
+        _mark_failed(entry, failure)
+    except Exception as exc:  # noqa: BLE001 — every failure ends as one plain message
+        _mark_failed(entry, LaunchFailure("start_failed", str(exc)))
 
 
 def _public(entry):
@@ -257,6 +558,13 @@ def _public(entry):
     out["ready"] = out.get("status") == "running"
     out["load_expected_s"] = expected_load_s(entry)
     out["load_last_s"] = last_load_s(entry)
+    out["first_load_note"] = launch_errors.first_load_note(entry.get("kind"))
+    if out.get("status") == "starting":
+        out["phase"] = "pulling image" if entry.get("pull") and not entry["pull"].get("finished") \
+            else out.get("phase")
+        slow = launch_errors.slow_load(entry)
+        if slow:
+            out["slow_load"] = slow.as_dict()
     return out
 
 
@@ -298,10 +606,16 @@ def servers_snapshot():
             elif e.get("adopted") and st is not None:
                 alive, rc = False, None
         if not alive:
+            explain = False
             with LOCK:
                 if e["status"] in LIVE_STATES:
                     e.update(status="exited", exitcode=rc, phase="process exited")
                     changed = True
+                    explain = not e.get("error_code")
+            if explain:
+                # why it stopped: exit status + the last lines of its log
+                classify_stopped(e, rc)
+                changed = True
             from .telemetry import record_usage
             record_usage(e, "exited")
             continue
@@ -595,6 +909,10 @@ def stop_server(rid):
     if not e:
         return stop_foreign(rid)
     try:
+        pull = (e.get("_pull") or {}).get("proc")
+        if pull is not None and pull.poll() is None:
+            # an image download still running: the client owns it, killing it cancels
+            os.killpg(pull.pid, signal.SIGKILL)
         if e.get("cname") and not e.get("native"):
             gone = ("No such container", "No such object", "is already in progress")
             for action in (["stop", "--time", "5", e["cname"]], ["rm", e["cname"]]):

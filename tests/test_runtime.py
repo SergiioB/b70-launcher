@@ -220,24 +220,6 @@ http.server.ThreadingHTTPServer(('127.0.0.1',port),H).serve_forever()
             runtime.servers_snapshot()
             self.assertEqual((entry['status'], entry['exitcode']), ('exited', 137))
 
-    def test_missing_image_is_refused_without_running_docker(self):
-        fake = support_env.TMPROOT / 'docker-missing-image'
-        fake.mkdir(exist_ok=True)
-        calls = fake / 'calls.txt'
-        script = fake / 'docker'
-        script.write_text(f'#!{sys.executable}\nimport sys\nopen({str(calls)!r},"a").write(" ".join(sys.argv[1:3])+"\\n")\n'
-                          'sys.exit(1 if sys.argv[1]=="image" else 0)\n')
-        script.chmod(0o755)
-        cfg = {'model_id': 'qwen36-35b', 'engine': 'llamacpp', 'port': support_env.free_port(),
-               'ctx': 8192, 'gpus': [1], 'no_test': True, 'dry_run': True}
-        plan = builders.build(cfg)
-        cfg['dry_run'] = False
-        with mock.patch.dict(os.environ, {'PATH': str(fake)}):
-            rid = runtime.launch(cfg, plan)
-            self._wait(lambda: runtime.RUNNING[rid]['status'] == 'exited')
-        self.assertIn('not on this machine', runtime.RUNNING[rid]['error'])
-        self.assertNotIn('run --rm', calls.read_text())
-
     def test_container_sees_only_the_selected_card(self):
         preflight = {'devices': [
             {'render': '/dev/dri/renderD128', 'card': 'card0', 'b70': True, 'accessible': True},

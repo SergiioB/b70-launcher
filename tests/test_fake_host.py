@@ -94,10 +94,13 @@ class TestNoGpuHost(unittest.TestCase):
             out = hardware.hardware_preflight(sysfs_root=empty, clients=[])
         self.assertEqual(out["devices"], [])
         self.assertEqual(out["profile"], {"b70_count": 0, "cards": []})
-        self.assertTrue(any("No DRM render nodes found" in b for b in out["blockers"]))
-        self.assertEqual(out["blockers_by_kind"]["native"],
-                         [b for b in out["blockers"] if "No DRM render nodes" in b
-                          or "No Arc Pro B70" in b or "No accessible Arc Pro B70" in b])
+        # one GPU blocker (launch_errors gives it a code, a title and a fix),
+        # and it is the whole `native` list
+        gpu = [f for f in out["blocker_info"]["all"] if f["error_code"].startswith("gpu_")]
+        self.assertEqual([f["error_code"] for f in gpu], ["gpu_none"])
+        self.assertIn(gpu[0]["error"], out["blockers"])
+        self.assertEqual(out["blockers_by_kind"]["native"], [gpu[0]["error"]])
+        self.assertTrue(gpu[0]["error_next"])
 
     def test_empty_proc_root_has_no_clients(self):
         with tempfile.TemporaryDirectory() as empty:

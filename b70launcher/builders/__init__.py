@@ -12,7 +12,7 @@ card's hwmon cap).
 import os
 from pathlib import Path
 
-from .. import catalog, scan
+from .. import catalog, launch_errors, scan
 from ..paths import IS_WIN
 from . import common
 from .common import BuildError, Bld
@@ -133,6 +133,7 @@ def _kind_builder(kind):
 
 def build(cfg):
     warns = []
+    model = engine = None  # set once the launch target is known, for a refusal's fields
     try:
         if cfg.get("custom_path") and cfg.get("model_id") not in (None, "", "__custom__"):
             # never silently drop half the request: a custom artifact and a
@@ -147,11 +148,12 @@ def build(cfg):
             det = scan.detect(model, engine)
         recipe = (model or {}).get("recipes", {}).get(engine)
         if not model or not recipe:
-            return {"error": "no recipe for that model+engine", "warnings": warns}
+            return _refused(cfg, model, engine, "no recipe for that model+engine", warns)
         hold = str(recipe.get("operator_hold") or "").strip()
         if hold:
             if not cfg.get("dry_run"):
-                return {"error": f"recipe is on operator hold: {hold}", "warnings": warns}
+                return _refused(cfg, model, engine, f"recipe is on operator hold: {hold}", warns,
+                        code="recipe_hold")
             warns.append(f"operator hold: {hold} — real launches are refused until the operator releases the recipe.")
         common.validate_models_dir(cfg)  # BuildError on a rogue models_dir
         ctxres = scan.resolve_ctx(model, engine, det)
@@ -175,7 +177,7 @@ def build(cfg):
         b = Bld(cfg, model, engine, recipe, det, warns)
         builder = _kind_builder(recipe.get("kind", ""))
         if builder is None:
-            return {"error": f"unknown recipe kind {recipe.get('kind')}", "warnings": warns}
+            return _refused(cfg, model, engine, f"unknown recipe kind {recipe.get('kind')}", warns)
         out = builder(b)
         tokens = out["tokens"]
         image = out.get("effective_binary") or recipe.get("image", "")
@@ -200,4 +202,18 @@ def build(cfg):
             "artifact_mib": round(artifact_mib, 1) if artifact_mib else None,
         }
     except BuildError as e:
-        return {"error": str(e), "warnings": warns}
+        return _refused(cfg, model, engine, str(e), warns)
+    except launch_errors.LaunchFailure as e:
+        return _refused(cfg, model, engine, str(e), warns, code=e.code, title=e.title,
+                        next_step=e.next_step, details=e.details)
+
+
+def _refused(cfg, model, engine, message, warns, code="build_error", title=None, next_step=(), details=None):
+    """A build that cannot produce a plan: the message the callers always
+    read, plus the launch_errors fields so the CLI and the app can say what
+    to do (see ``launch_errors.LaunchFailure.as_dict``)."""
+    out = {"error": message, "warnings": warns, "model_id": (model or {}).get("id") or cfg.get("model_id"),
+           "error_code": code, "error_title": title or launch_errors.TITLES.get(code, "Launch failed"),
+           "error_next": list(next_step)}
+    out.update(details or {})
+    return out
