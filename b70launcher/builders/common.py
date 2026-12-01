@@ -62,6 +62,23 @@ def cname_for(model_id, kind, port):
     return base.strip("-")
 
 
+def native_path_warning(path, image, label="llama_bin"):
+    """The sentence for a configured native binary that will not be used.
+
+    A path that is set but missing (or not executable) used to change where
+    the engine runs without a word: the plan silently became a container. Say
+    the path, what runs instead, and which setting to fix."""
+    p = Path(str(path or ""))
+    if p.is_file() and os.access(str(p), os.X_OK):
+        return ""
+    why = ("does not exist" if not p.exists() else
+           "is not a file" if not p.is_file() else "is not executable")
+    return (f"{label} {p} {why} — this launch runs the engine in a container "
+            f"({image or 'the recipe image'}) instead, not on this PC. Fix the setting "
+            f"({label} must point at an existing, executable engine binary) or remove it "
+            "to use the container without this warning.")
+
+
 def pretty(tokens, width=96):
     sep = " ^" if IS_WIN else " \\"
     lines, cur = [], ""

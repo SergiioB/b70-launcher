@@ -47,10 +47,12 @@ def free_port():
         return server.getsockname()[1]
 
 
-def write_file(path, data=b'\0' * 256):
+def write_file(path, data=b'\0' * 256, mode=None):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(data)
+    if mode is not None:
+        path.chmod(mode)
     return path
 
 
