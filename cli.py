@@ -1667,6 +1667,21 @@ def cmd_launch(g, a):
     return 0
 
 
+def _stop_pool(st, everything):
+    """Ids `b70 stop` acts on when no name is given. An engine that is up (or
+    loading) and foreign GPU workloads are the targets; an entry that is
+    stopping or could not stop is one only when nothing else is, or with
+    --all, so a stuck leftover never hides the engine you mean."""
+    running = st.get("running", [])
+    live = [e["id"] for e in running if e.get("status") in ("running", "starting")]
+    stuck = [e["id"] for e in running if e.get("status") in ("stopping", "stop_failed")]
+    foreign = [f["id"] for f in ((st.get("preflight") or {}).get("foreign") or [])
+               if f.get("id") and f["id"] not in live + stuck]
+    if everything:
+        return live + stuck + foreign
+    return (live + foreign) or stuck
+
+
 def _resolve_stop_target(st, query):
     running = [e for e in st.get("running", []) if e.get("status") != "stopped"]
     foreign = (st.get("preflight") or {}).get("foreign") or []
@@ -1675,10 +1690,11 @@ def _resolve_stop_target(st, query):
         die("no engines running", hint="launch one first: b70 launch <model>")
     q = str(query or "").strip()
     if not q:
-        if len(active) == 1:
-            return active[0]
+        pool = _stop_pool(st, False)
+        if len(pool) == 1:
+            return pool[0]
         die("several servers match — pick one",
-            hint="active: " + ", ".join(active) + "  (or pass --all)")
+            hint="active: " + ", ".join(pool) + "  (or pass --all)")
     for e in running:
         if e.get("id") == q:
             return e["id"]
@@ -1720,11 +1736,7 @@ def cmd_stop(g, a):
     st = c.get("/api/state")
     ids = []
     if a.all or not a.rids:
-        live = [e["id"] for e in st.get("running", [])
-                if e.get("status") in ("running", "starting", "stopping", "stop_failed")]
-        foreign_ids = [f["id"] for f in ((st.get("preflight") or {}).get("foreign") or [])
-                       if f.get("id") and f["id"] not in live]
-        active = live + foreign_ids
+        active = _stop_pool(st, a.all)
         if not active:
             if g.json:
                 jprint({"stopped": [], "failed": []})

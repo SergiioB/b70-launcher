@@ -32,7 +32,7 @@ try:
 except ImportError:
     from tests import support_env
 
-from b70launcher import launch_errors, runtime
+from b70launcher import hardware, http_api, launch_errors, paths, runtime
 import cli
 
 TMP = support_env.TMPROOT
@@ -43,6 +43,9 @@ LauncherStateCase = support_env.LauncherStateCase
 # follows FAKE_STOP: "slow" sleeps FAKE_SLEEP s then removes the container and
 # exits 0, "gone-error" removes it but exits 1, "stuck" exits 1 and leaves it
 # running. `rm` of a removed container is "No such container".
+# FAKE_INSPECT breaks `inspect`: "down" = the daemon does not answer (exit 1,
+# not "No such object"), "hang" = it sleeps FAKE_HANG s. Every call is logged to
+# calls.log next to the state dir (`{{json .}}` inspects are the state checks); a container file may hold its labels as JSON.
 FAKE_DOCKER = r'''#!{python}
 import json, os, subprocess, sys, time
 args = sys.argv[1:]
@@ -53,10 +56,27 @@ if args and args[0] == "-H":
 cmd = args[0]
 names = [a for a in args[1:] if not a.startswith("-") and not a.startswith("{{") and a not in ("5", "10")]
 path = lambda n: os.path.join(state, n)
+with open(os.path.join(state, "..", "calls.log"), "a") as calls:
+    calls.write(" ".join(args) + "\n")
+if cmd == "ps":
+    print("\n".join(os.listdir(state)))
+    sys.exit(0)
 if cmd == "inspect":
+    # only the state inspect (`{{json .}}`) breaks; the id lookups of the hardware
+    # probe keep answering, so a test measures one code path at a time
+    broken = os.environ.get("FAKE_INSPECT") if "json ." in " ".join(args) else None
+    if broken == "hang":
+        time.sleep(float(os.environ.get("FAKE_HANG", "60")))
+        sys.exit(1)
+    if broken == "down":
+        sys.stderr.write("Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?\n")
+        sys.exit(1)
     out = [n for n in names if os.path.exists(path(n))]
     for n in out:
-        print(json.dumps({{"Name": "/" + n, "State": {{"Running": True, "Status": "running", "ExitCode": 0}}}}))
+        text = open(path(n)).read()
+        labels = json.loads(text) if text else {{}}
+        print(json.dumps({{"Name": "/" + n, "State": {{"Running": True, "Status": "running", "ExitCode": 0}},
+                          "Config": {{"Labels": labels}}}}))
     if len(out) < len(names):
         sys.stderr.write("Error: No such object: " + names[-1] + "\n")
         sys.exit(1)
@@ -98,8 +118,19 @@ class _Docker:
                     "FAKE_STATE": str(self.dir / "state")}
         self.env.update(env)
 
-    def run(self, cname):
-        (self.dir / "state" / cname).write_text("")
+    def run(self, cname, labels=None):
+        (self.dir / "state" / cname).write_text(json.dumps(labels) if labels else "")
+
+    def calls(self, cmd):
+        log = self.dir / "calls.log"
+        return [line.split()[0] for line in log.read_text().splitlines()].count(cmd) if log.exists() else 0
+
+    def state_inspects(self):
+        return [line for line in self.lines() if line.startswith("inspect") and "{{json .}}" in line]
+
+    def lines(self):
+        log = self.dir / "calls.log"
+        return log.read_text().splitlines() if log.exists() else []
 
     def exists(self, cname):
         return (self.dir / "state" / cname).exists()
@@ -274,6 +305,182 @@ class TestStaleEntriesDoNotBlock(_StopCase):
         self.assertEqual(entry["status"], "stop_failed")
 
 
+class TestDockerThatDoesNotAnswer(_StopCase):
+    """Unknown is not gone: a Docker that cannot say keeps every entry blocking,
+    and the check that asks must not make /api/state slower than the CLI waits."""
+
+    def _stuck(self, docker, n=2, status="stop_failed"):
+        return [self.container(docker, f"nemotron-35-vllm-82{i}0", status, gpus=(i + 1,)) for i in range(n)]
+
+    def _assert_blocks(self, entry):
+        with self.assertRaises(launch_errors.LaunchFailure) as port:
+            self.launch_other(entry["port"], gpus=(7,))
+        self.assertEqual(port.exception.code, "port_in_use")
+        with self.assertRaises(launch_errors.LaunchFailure) as gpu:
+            self.launch_other(support_env.free_port(), gpus=tuple(entry["gpus"]))
+        self.assertEqual(gpu.exception.code, "gpu_busy")
+        self.assertIn(entry["status"], ("stopping", "stop_failed"))
+
+    def test_state_asks_docker_once_and_briefly_however_many_entries_are_stuck(self):
+        # real run: a hung docker made /api/state cost ~10 s per stuck entry,
+        # twice per request, past the CLI's 15 s: `b70 status` died as DaemonDown
+        with _Docker(FAKE_INSPECT="hang", FAKE_HANG="4") as docker, \
+                mock.patch.object(runtime, "STALE_CHECK_S", 0.5, create=True):
+            entries = self._stuck(docker, n=3)
+            started = time.monotonic()
+            state = http_api.state_response()
+            elapsed = time.monotonic() - started
+            self.assertEqual(len(docker.state_inspects()), 1, docker.lines())
+            self.assertLess(elapsed, 3)
+            by_id = {e["id"]: e for e in state["running"]}
+            for entry in entries:
+                self.assertEqual(by_id[entry["id"]]["status"], "stop_failed")  # still listed, still blocking
+                self.assertEqual(entry["status"], "stop_failed")
+
+    def test_state_with_a_live_engine_and_stuck_entries_is_one_inspect(self):
+        with _Docker() as docker:
+            self._stuck(docker, n=2)
+            live = self.container(docker, "live-8300", "running", gpus=(3,))
+            live["native"], live["cname"] = False, "b70-live-8300"
+            http_api.state_response()
+            self.assertEqual(len(docker.state_inspects()), 1, docker.lines())
+
+    def test_docker_that_does_not_answer_leaves_entries_blocking(self):
+        for broken in ("down", "hang"):
+            with self.subTest(broken), \
+                    _Docker(FAKE_INSPECT=broken, FAKE_HANG="2") as docker, \
+                    mock.patch.object(runtime, "STALE_CHECK_S", 0.5, create=True):
+                entries = self._stuck(docker, n=1)
+                runtime.reconcile_stale_stops()
+                self._assert_blocks(entries[0])
+                runtime.RUNNING.clear()
+
+    def test_container_running_says_unknown_for_a_docker_error_and_gone_only_for_no_such_object(self):
+        with _Docker() as docker:
+            docker.run("b70-here")
+            self.assertIs(runtime._container_running("b70-here"), True)
+            self.assertIs(runtime._container_running("b70-absent"), False)
+        with _Docker(FAKE_INSPECT="down") as docker:
+            docker.run("b70-here")
+            self.assertIsNone(runtime._container_running("b70-here"))
+            entry = _entry("x", "stop_failed", support_env.free_port(), cname="b70-here")
+            self.assertIsNone(runtime._entry_running(entry))
+
+    def test_stop_while_docker_is_unreachable_is_not_stopped_and_the_port_and_card_stay_refused(self):
+        with _Docker(FAKE_STOP="stuck", FAKE_INSPECT="down") as docker:
+            entry = self.container(docker, "nemotron-35-vllm-8200", "running", gpus=(1,))
+            with self.assertRaises(ValueError) as caught:
+                runtime.stop_server(entry["id"])
+            self.assertIn("did not say whether it still runs", str(caught.exception))
+            self.assertEqual(entry["status"], "stop_failed")
+            self._assert_blocks(entry)
+            self.assertTrue(docker.exists(entry["cname"]))
+
+
+class TestStopWithoutAName(unittest.TestCase):
+    def _stop(self, running, rids=(), all_=False, foreign=()):
+        calls = []
+
+        class Daemon:
+            def get(self, path, timeout=None):
+                return {"running": running, "preflight": {"foreign": list(foreign)}}
+
+            def post(self, path, obj=None, timeout=None):
+                calls.append(obj["id"])
+                return {"ok": True}
+
+        out = io.StringIO()
+        with mock.patch.object(cli, "daemon_client", return_value=Daemon()), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            try:
+                code = cli.cmd_stop(argparse.Namespace(json=True),
+                                    argparse.Namespace(rids=list(rids), all=all_))
+            except SystemExit as exc:
+                code = exc.code
+        return code, calls
+
+    def test_one_live_engine_is_the_target_next_to_a_stuck_entry(self):
+        # main stopped the running engine; a leftover must not turn that into "several match"
+        for stuck in ("stop_failed", "stopping"):
+            code, calls = self._stop([{"id": "stuck-one", "status": stuck, "port": 8200},
+                                      {"id": "live-one", "status": "running", "port": 8201}])
+            self.assertEqual((code, calls), (0, ["live-one"]), stuck)
+        code, calls = self._stop([{"id": "stuck-one", "status": "stop_failed", "port": 8200},
+                                  {"id": "loading-one", "status": "starting", "port": 8201}])
+        self.assertEqual((code, calls), (0, ["loading-one"]))
+
+    def test_only_stuck_entries_are_the_target_when_nothing_is_live(self):
+        code, calls = self._stop([{"id": "stuck-one", "status": "stop_failed", "port": 8200}])
+        self.assertEqual((code, calls), (0, ["stuck-one"]))
+
+    def test_two_live_engines_still_need_a_name_or_all(self):
+        running = [{"id": "a", "status": "running", "port": 8200}, {"id": "b", "status": "running", "port": 8201},
+                   {"id": "stuck-one", "status": "stop_failed", "port": 8202}]
+        code, calls = self._stop(running)
+        self.assertEqual((code, calls), (1, []))
+        code, calls = self._stop(running, all_=True)
+        self.assertEqual((code, sorted(calls)), (0, ["a", "b", "stuck-one"]))
+
+    def test_a_live_engine_and_a_foreign_workload_are_two_candidates(self):
+        code, calls = self._stop([{"id": "a", "status": "running", "port": 8200}],
+                                 foreign=[{"id": "container:x", "cname": "x"}])
+        self.assertEqual((code, calls), (1, []))
+
+
+class TestAdoptionKeepsAStuckEntryStuck(_StopCase):
+    """F8 again, after a daemon restart: the entry must still read as stuck."""
+
+    def _persist(self, entry):
+        persisted = {k: v for k, v in entry.items() if k not in ("proc", "log_proc")}
+        paths.STATE_PATH.write_text(json.dumps({entry["id"]: persisted}))
+        runtime.RUNNING.pop(entry["id"], None)
+
+    def _assert_stuck(self, rid, port):
+        adopted = runtime.RUNNING[rid]
+        self.assertEqual((adopted["status"], adopted["phase"]), ("stop_failed", "stop failed"))
+        self.assertEqual(runtime._public(adopted)["clear_cmd"], f"b70 stop {rid}")
+        with self.assertRaises(launch_errors.LaunchFailure) as refused:
+            self.launch_other(port)
+        text = refused.exception.message + " ".join(refused.exception.next_step)
+        self.assertNotIn("loading", text)
+        self.assertIn(f"b70 stop {rid}", text)
+
+    def test_container_that_could_not_be_stopped_is_adopted_as_stop_failed(self):
+        for status in ("stop_failed", "stopping"):
+            with self.subTest(status), _Docker() as docker, \
+                    mock.patch.object(hardware, "recipe_sockets", return_value={""}):
+                port = support_env.free_port()
+                rid = f"nemotron-35-vllm-{port}"
+                entry = _entry(rid, status, port, cname=f"b70-{rid}", phase="stop failed",
+                               error="Stop failed: device busy")
+                docker.run(entry["cname"], {"b70.launcher.rid": rid, "b70.launcher.port": str(port)})
+                self._persist(entry)
+                runtime.adopt_containers()
+                self._assert_stuck(rid, port)
+                runtime.RUNNING.pop(rid)
+
+    def test_container_that_was_loading_is_still_adopted_as_starting(self):
+        with _Docker() as docker, mock.patch.object(hardware, "recipe_sockets", return_value={""}):
+            port = support_env.free_port()
+            rid = f"nemotron-35-vllm-{port}"
+            entry = _entry(rid, "starting", port, cname=f"b70-{rid}", phase="loading weights")
+            docker.run(entry["cname"], {"b70.launcher.rid": rid, "b70.launcher.port": str(port)})
+            self._persist(entry)
+            runtime.adopt_containers()
+            self.assertEqual(runtime.RUNNING[rid]["status"], "starting")
+
+    def test_native_process_that_could_not_be_stopped_is_adopted_as_stop_failed(self):
+        port = support_env.free_port()
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "llama-server", str(port)])
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        rid = f"native-{port}"
+        with mock.patch.object(hardware, "recipe_sockets", return_value=set()):
+            self._persist(_entry(rid, "stop_failed", port, native=True, pid=child.pid, phase="stop failed"))
+            runtime.adopt_containers()
+        self._assert_stuck(rid, port)
+
+
 class TestBlockerWording(_StopCase):
     def _refusals(self, docker, status):
         entry = self.container(docker, "nemotron-35-vllm-8200", status, gpus=(1,))
@@ -402,6 +609,36 @@ class TestPortReuse(_StopCase):
         self._two_entries(port)
         out = runtime.test_prompt({"id": "inkling2-mini-vllm-8400", "port": port})
         self.assertTrue(out["ok"], out)
+
+    def test_harness_by_port_reaches_the_live_server_not_the_exited_leftover(self):
+        port, _ = self._server()
+        # the leftover comes first, as in the real run
+        runtime.RUNNING["old-8400"] = _entry("old-8400", "exited", port, native=True, pid=os.getpid())
+        runtime.RUNNING["live-8400"] = _entry("live-8400", "running", port, native=True, pid=os.getpid())
+        opened = []
+        with mock.patch("b70launcher.harness.open_harness",
+                        side_effect=lambda cfg, entry: opened.append((cfg["port"], entry["id"])) or {"ok": True}):
+            self.assertEqual(http_api._harness({"port": port}), {"ok": True})
+        self.assertEqual(opened, [(port, "live-8400")])
+
+    def test_harness_by_port_with_only_a_leftover_is_refused(self):
+        port = support_env.free_port()
+        runtime.RUNNING["old-8400"] = _entry("old-8400", "exited", port, native=True)
+        with mock.patch("b70launcher.harness.open_harness") as opener, self.assertRaises(ValueError):
+            http_api._harness({"port": port})
+        opener.assert_not_called()
+
+    def test_live_entry_wins_the_port_in_every_order_and_rank(self):
+        ranking = ["running", "starting", "stopping", "stop_failed"]
+        port = support_env.free_port()
+        for owner in (runtime.entry_for_port, lambda p: cli._entry_on_port(list(runtime.RUNNING.values()), p)):
+            for better in range(len(ranking)):
+                for worse in range(better + 1, len(ranking)):
+                    for order in ((better, worse), (worse, better)):
+                        runtime.RUNNING.clear()
+                        for i in order:
+                            runtime.RUNNING[f"e-{ranking[i]}"] = _entry(f"e-{ranking[i]}", ranking[i], port, native=True)
+                        self.assertEqual(owner(port)["status"], ranking[better], (order, owner))
 
     def test_only_a_live_entry_owns_a_port(self):
         port = support_env.free_port()

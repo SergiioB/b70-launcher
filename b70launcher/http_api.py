@@ -57,7 +57,7 @@ def state_response():
             'version': paths.VERSION, 'is_win': paths.IS_WIN,
             'update': dict(catalog.UPDATE_INFO, install=selfupdate.status()),
             'recipe_notices': catalog.recipe_notices(), 'recipes_remote': catalog.RECIPE_REMOTE,
-            'preflight': runtime.preflight(), 'scan': {'state': scan.SCAN.get('state'), 'ts': scan.SCAN.get('ts'), 'roots': scan.SCAN.get('roots', [])},
+            'preflight': runtime.preflight(reconcile=False), 'scan': {'state': scan.SCAN.get('state'), 'ts': scan.SCAN.get('ts'), 'roots': scan.SCAN.get('roots', [])},
             'clients': harness.clients_available(),
             'custom_templates': builders.CUSTOM_TEMPLATES}
 

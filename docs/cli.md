@@ -303,8 +303,10 @@ local agents an OpenAI client.
 - `b70 test` reports the answer and the reasoning text separately and exits 1
   when the engine returned reasoning only.
 - `b70 stop` understands "starting" engines too: mid-load launches are
-  cancelled cleanly. It also picks up `stopping` and `stop_failed` engines (no
-  argument, or `--all`), so a stop that failed can be repeated; an entry whose
+  cancelled cleanly. It also picks up `stopping` and `stop_failed` engines, so a stop that
+  failed can be repeated: with `--all`, or with no argument when nothing else
+  is running (a single live engine is the no-argument target; a stuck leftover
+  never hides it). An entry whose
   container or process is already gone is cleared on the next status call or
   launch and never blocks a port or a GPU.
 - `b70 test <id>` posts the id it resolved, so it never tests another server

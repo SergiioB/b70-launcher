@@ -550,7 +550,10 @@ launches on them are refused with the entry named and its state spelled out
 ("is being stopped and has not exited yet", "could not be stopped and is still
 running"; "still loading" is only for `starting`). Once its container or
 process is gone, any `/api/state`, `/api/servers` or launch reconciles it to
-`stopped` and it stops blocking. `/api/state` and `/api/servers` list such
+`stopped` and it stops blocking. The check is one `docker inspect` per socket
+with a 3 s bound, shared by the whole `/api/state` request; a Docker that does
+not answer proves nothing, so the entry keeps blocking. After a launcher restart
+such an entry is adopted as `stop_failed` with its `clear_cmd`. `/api/state` and `/api/servers` list such
 entries (`status` `stopping` / `stop_failed`, `phase` the same words) with
 `clear_cmd` (`b70 stop <id>`), and `preflight` counts them as owning their
 card rather than showing a foreign workload.
