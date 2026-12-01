@@ -70,6 +70,7 @@ TITLES = {
     "engine_exited": "The engine stopped while loading",
     "engine_stopped": "The engine stopped",
     "oom": "The engine ran out of memory",
+    "ctx_too_large": "The context does not fit in the GPU memory",
     "engine_killed": "The engine was killed",
     "bad_flag": "The engine rejected an option",
     "file_missing": "A file the engine needs is missing",
@@ -625,6 +626,22 @@ _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _PROGRESS_RE = re.compile(r"^\s*\d+%\|")
 _FRAME_RE = re.compile(r'^\s*File "[^"]*", line \d+|^\s*(?:raise|return|yield)\b')  # traceback frames
 _TRACEBACK = "Traceback (most recent call last):"
+# A process the engine started names itself and its pid on every line it logs,
+# and a logged record repeats the level, time and source on each of its lines
+# (vLLM: `(EngineCore pid=1663614) ERROR 12-01 20:28:43 [core.py:1777] ValueError: …`).
+# The server that started it (`APIServer`) is the parent, not a child.
+_CHILD_RE = re.compile(r"^\((?P<who>[^()\n]+? pid=\d+)\) "
+                       r"(?:(?P<level>[A-Z]+) \d\d-\d\d \d\d:\d\d:\d\d \[[^\]\n]*\] )?(?P<body>.*)$")
+_PARENT_RE = re.compile(r"^APIServer\b")
+# `ValueError: …`, `KeyboardInterrupt`: the last line of a traceback.
+_EXCEPTION_RE = re.compile(r"^[\w.]+(?::|\s*$)")
+# a chained exception's header: another traceback follows it
+_CHAIN_RE = re.compile(r"^(?:The above exception was the direct cause of the following exception:"
+                       r"|During handling of the above exception, another exception occurred:)$")
+# what Python 3.11+ adds under a frame: the failing expression's marks (`~~^~~`),
+# the lines it left out (`...<7 lines>...`), exception-group numbering
+_POINTER_RE = re.compile(r"^\s*(?:[~^]+|\.\.\.<\d+ lines?>\.\.\.|\+ -+ \d+ -+ \+?)\s*$")
+_FRAME_LINE_RE = re.compile(r'^\s*File "[^"]*", line \d+')
 
 
 def log_frames(text):
@@ -639,20 +656,104 @@ def log_frames(text):
     return out
 
 
+def _meaningful(line):
+    return line != _TRACEBACK and not _PROGRESS_RE.match(line) and not _FRAME_RE.match(line)
+
+
+def _child_line(line):
+    """``(who, level, body)`` for a line a child process logged, else None.
+    ``body`` is the line without the process name, level, time and source."""
+    match = _CHILD_RE.match(line)
+    if match is None or _PARENT_RE.match(match["who"]):
+        return None
+    return match["who"], match["level"], match["body"]
+
+
+def _shown(line):
+    """A log line as the excerpt shows it: a child's keeps its process name, not
+    the level, time and source that come with every line of a logged record."""
+    child = _child_line(line)
+    return f"({child[0]}) {child[2].strip()}" if child else line
+
+
+def _body(line):
+    child = _child_line(line)
+    return child[2] if child else line
+
+
+def _child_root_cause(lines):
+    """``(first, last)``: the indexes in ``lines`` of the `Traceback` line and of
+    the exception line of the last traceback a child process logged, the last
+    of a chain of exceptions. None when no child that logged an error has one.
+
+    A child's lines are followed through the log, not read as one block: the
+    next process may log between them. A traceback is its `Traceback` line, the
+    indented lines under it and its exception line."""
+    errored, state, found = set(), {}, None
+    for index, line in enumerate(lines):
+        child = _child_line(line)
+        if child is None:
+            continue
+        who, level, body = child
+        if level in ("ERROR", "CRITICAL"):
+            errored.add(who)
+        trace = state.get(who)  # (index of its first line, whether another follows)
+        if body == _TRACEBACK:
+            state[who] = (trace[0] if trace and trace[1] else index, False)
+        elif trace is None or not body.strip() or body[0] in " \t":
+            continue  # not in a traceback; or a frame, its source, the marks under it
+        elif _CHAIN_RE.match(body):
+            state[who] = (trace[0], True)
+        else:
+            if _EXCEPTION_RE.match(body) and who in errored:
+                found = (trace[0], index)
+            del state[who]
+    return found
+
+
+def _root_cause_lines(lines, first, last, limit, width):
+    """The excerpt of a log whose root cause a child process logged (``first``,
+    ``last``: `_child_root_cause`): the frame the exception was raised in and its
+    source line, the exception, then the log's last line — the parent's summary."""
+    frames = [i for i in range(first, last) if _FRAME_LINE_RE.match(_body(lines[i]))]
+    where = []
+    if frames:
+        where = [frames[-1]]
+        nxt = _body(lines[frames[-1] + 1]) if frames[-1] + 1 < last else ""
+        if nxt.strip() and not _POINTER_RE.match(nxt) and not _FRAME_LINE_RE.match(nxt):
+            where.append(frames[-1] + 1)
+    exception = _shown(lines[last])[:width]
+    after = [_shown(line)[:width] for line in lines[last + 1:]
+             if _meaningful(_body(line)) and not _POINTER_RE.match(_body(line))]
+    # the exception and the log's last line are the point: a short limit drops the frame first
+    final = [after[-1]] if after and after[-1] != exception and limit > 1 else []
+    room = max(0, limit - 1 - len(final))
+    before = [_shown(lines[i])[:width] for i in where][-room:] if room else []
+    return [*before, exception, *final]
+
+
 def log_tail(text, cause="", limit=LOG_TAIL_LINES, width=LOG_TAIL_WIDTH, skip=0):
     """The last meaningful lines of an engine log: not the command line the
     launcher wrote first (``skip`` bytes), not the traceback header or file
     frames, not progress-bar noise. ``cause`` is kept even when later lines
-    would push it out, so the line the classification rests on is shown."""
-    keep = [line[:width] for line in log_frames((text or "")[skip:])
-            if line != _TRACEBACK and not _PROGRESS_RE.match(line)
-            and not _FRAME_RE.match(line)]
-    tail = keep[-limit:]
+    would push it out, so the line the classification rests on is shown.
+
+    When a process the engine started logged a traceback (vLLM's
+    ``(EngineCore pid=…) ERROR`` line), that is where the failure started: the
+    parent process only repeats it as a summary many lines later ("See root
+    cause above"). The lines then are the frame the exception was raised in,
+    the exception itself, then the log's last line."""
+    lines = log_frames((text or "")[skip:])
+    root = _child_root_cause(lines)
+    if root is None:
+        tail = [line[:width] for line in lines if _meaningful(line)][-limit:]
+    else:
+        tail = _root_cause_lines(lines, *root, limit, width)
     if cause:
         frames = log_frames(cause)
-        cause = (frames[-1] if frames else cause)[:width]
-        if cause not in tail:
-            tail = [cause] + tail[:limit - 1]  # in, in place of the oldest line
+        cause = frames[-1] if frames else cause
+        if cause[:width] not in tail and _shown(cause)[:width] not in tail:
+            tail = [cause[:width]] + tail[:limit - 1]  # in, in place of the oldest line
     return tail
 
 
@@ -678,7 +779,6 @@ _OOM_RULES = (
     ("gpu", r"OUT_OF_DEVICE_MEMORY|CL_OUT_OF_DEVICE_MEMORY"),
     ("gpu", r"alloc_ptr failed"),
     ("gpu", r"Free memory on device .* is less than desired GPU memory utilization"),
-    ("gpu", r"No available memory for the cache blocks"),
     ("system", r"OUT_OF_HOST_MEMORY|std::bad_alloc|MemoryError|Cannot allocate memory|"
                r"failed to allocate host"),
     ("gpu", r"failed to allocate \S* ?buffer of size"),
@@ -718,6 +818,23 @@ _CRASH_RULES = (
     ("", r"terminate called after throwing an instance of '[^']+'"),
 )
 _DAEMON_RULES = (("what", r"docker: Error response from daemon: (?P<what>.+)"),)
+
+# What vLLM prints when the KV cache cannot hold one request at the model's
+# max seq len (`_check_enough_kv_cache_memory`): the measured first sentence
+# only, byte-identical from v0.27 to `main`. The advice after it was reworded
+# in v0.33 and in v0.34, and since v0.34 part of it is computed, so it is never
+# matched. One real log prints the two numbers at a different precision.
+_KV_RULES = (
+    ("fit", r"To serve at least one request with the model's max seq len \((?P<seq>\d+)\), "
+            r"\((?P<needed>\d+(?:\.\d+)?) GiB KV cache is needed, which is larger than the "
+            r"available KV cache memory \((?P<available>\d+(?:\.\d+)?) GiB\)\."),
+    # The same check one branch earlier: nothing at all is left for the KV
+    # cache, so no context and no KV dtype makes it fit.
+    ("none", r"No available memory for the cache blocks"),
+)
+_KV_FIT_RE = re.compile(r"estimated maximum model length is (?P<fit>\d+)\.")
+MIN_CTX = 512  # the build refuses a smaller context (builders/common.py)
+_EIGHT_BIT_KV = ("fp8", "fp8_e4m3", "fp8_e5m2")
 _GPU_RUNTIME_RE = re.compile(r"could not select device driver|with capabilities: \[\[gpu\]\]|"
                              r"/dev/dri|level zero|ze_", re.I)
 _MODEL_PATH_RE = re.compile(r"/models?/|\.gguf\b|\.safetensors\b|\.bin\b|\.xml\b|snapshots/|hf-repo", re.I)
@@ -737,14 +854,88 @@ def _signal_of(exitcode):
     return None
 
 
+def _ctx_that_fits(fit):
+    """The context to suggest under vLLM's estimate of what fits: rounded down
+    to a step of its size, and nothing when that is below the build's floor."""
+    fit = int(fit or 0)
+    step = 1024 if fit >= 8192 else 256 if fit >= 1024 else 128
+    fit -= fit % step
+    return fit if fit >= MIN_CTX else None
+
+
+def _context_does_not_fit(measured, model_id, engine, path, port, gpus, free_gpus, display_gpus,
+                          kv_options, kv, phase=""):
+    """``(message, steps, details)`` for ``ctx_too_large``, the message without
+    its last period.
+
+    ``measured`` is what the log line said — ``seq``, ``needed`` and
+    ``available`` (GiB, as printed) and ``fit`` (vLLM's estimate of the largest
+    context that fits, 0 when it gave none) — or None when nothing at all was
+    left for the KV cache. ``gpus``: the cards the engine ran on;
+    ``free_gpus``: the cards that are free now (None when nobody looked);
+    ``display_gpus``: the cards that drive the desktop, which leave the engine
+    less memory; ``kv_options`` and ``kv``: the recipe's KV cache dtypes and
+    the one this launch used."""
+    def cmd(*flags):
+        return launch_cmd(model_id, engine, *flags, path=path)
+
+    pin = ["--gpus", ",".join(map(str, gpus))] if len(gpus) else []
+    port_flag = ["--port", port] if port else []
+    desktop = sorted(set(gpus) & set(display_gpus or ()))
+    steps, details = [], {}
+
+    if measured is not None:
+        seq, fit = int(measured["seq"]), int(measured["fit"])
+        details = {"ctx": seq, "kv_needed_gib": float(measured["needed"]),
+                   "kv_available_gib": float(measured["available"]), "ctx_max_fit": fit or None}
+        message = (f"The engine stopped{phase}: a {seq:,}-token context needs {measured['needed']} GiB "
+                   f"of KV cache, but only {measured['available']} GiB are left on the GPU")
+        if fit:
+            message += f". By vLLM's estimate, a context of at most {fit:,} tokens fits"
+        suggest = _ctx_that_fits(fit)
+        if suggest:
+            details["suggested_ctx"] = suggest
+            steps.append(f"Launch with a smaller context: {cmd(*pin, '--ctx', suggest, *port_flag)}.")
+    else:
+        message = (f"The engine stopped{phase}: after the model and its workspace, no GPU memory is "
+                   "left for the KV cache, so no context fits")
+
+    # the same launch on as many free cards, none of them one that drives the desktop
+    others = []
+    if free_gpus is not None and len(gpus):
+        others = [g for g in free_gpus if g not in gpus and g not in (display_gpus or ())][:len(gpus)]
+    if others and len(others) == len(gpus):
+        cards = f"GPU {others[0]}" if len(others) == 1 else "GPUs " + ",".join(map(str, others))
+        note = (f" GPU {desktop[0]} drives the desktop, which leaves it less memory for the model."
+                if desktop else "")
+        steps.append(f"Or launch on {cards}, which {'is' if len(others) == 1 else 'are'} free: "
+                     f"{cmd('--gpus', ','.join(map(str, others)), *port_flag)}.{note}")
+    if measured is not None and "fp8" in kv_options and kv not in _EIGHT_BIT_KV:
+        # only when the recipe offers it and this launch did not already use an 8-bit cache
+        how = ("which halves the memory the context needs" if kv in ("", "auto", "bf16", "fp16", "f16")
+               else "which needs less memory per token")
+        steps.append(f"Or use an fp8 KV cache, {how}: {cmd(*pin, '--kv', 'fp8', *port_flag)}.")
+    if measured is None or not steps:
+        steps += ["Free the card: `b70 status` shows what uses each GPU, and `b70 stop --all` stops "
+                  "the engines this launcher started.",
+                  "Or close the other programs that use the GPU."]
+    return message, steps, details
+
+
 def classify_exit(exitcode, log_text, *, native=False, model_id="", engine="", ctx=None,
                   port=None, downloadable=False, while_loading=True, rid="", image=None,
-                  skip=0):
+                  skip=0, path=None, kv_options=(), kv="", gpus=(), free_gpus=None, display_gpus=()):
     """Why an engine process or container stopped, from its exit status and log.
 
     Returns a ``LaunchFailure`` carrying ``exitcode`` and the ``log_tail``. The
     cause is named only when an exact log line or exit status says so; the
-    default is ``engine_exited`` (``engine_stopped`` once it had been serving)."""
+    default is ``engine_exited`` (``engine_stopped`` once it had been serving).
+
+    For a context that does not fit, the fix steps name this launch again:
+    ``path`` is a custom artifact's path, ``kv_options`` the recipe's KV cache
+    dtypes and ``kv`` the one used, ``gpus`` the cards it ran on, and
+    ``free_gpus`` / ``display_gpus`` the cards that are free now and those that
+    drive the desktop (``free_gpus`` None when nobody looked)."""
     text = (log_text or "")[skip:]
     phase = " while loading" if while_loading else ""
     logs = f"Read the full log: `b70 logs {rid}`." if rid else ""
@@ -782,6 +973,22 @@ def classify_exit(exitcode, log_text, *, native=False, model_id="", engine="", c
                               ["Install the Intel GPU container runtime listed in the README "
                                "requirements, then check `docker info`.", logs])
             code, kind = "docker_error", "daemon"
+
+    if code is None:
+        kind, match = _first(_KV_RULES, text)
+        if match is not None:
+            # vLLM's own check that one request of the model's max seq len fits
+            # in the memory left for the KV cache: more exact than any OOM line
+            code, cause = "ctx_too_large", _line_at(text, match.start())
+            measured = None
+            if kind == "fit":
+                found = _KV_FIT_RE.search(cause)
+                measured = {"seq": int(match["seq"]), "needed": match["needed"],
+                            "available": match["available"], "fit": int(found["fit"]) if found else 0}
+            message, steps, details = _context_does_not_fit(
+                measured, model_id, engine, path, port, gpus, free_gpus, display_gpus,
+                kv_options, kv, phase)
+            return finish(message + "." + stopped, steps + [logs], **details)
 
     if code is None:
         kind, match = _first(_OOM_RULES, text)
