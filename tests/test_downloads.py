@@ -9,6 +9,7 @@ Nothing touches the network, and no real HF token is ever read.
 """
 import errno
 import hashlib
+import io
 import json
 import os
 import socket
@@ -654,7 +655,7 @@ class TestFailures(DownloadCase):
             (OSError(errno.EROFS, "Read-only file system"), "no_permission", False),
         ]
         for status, code, retry in ((404, "not_found", False), (429, "rate_limited", True), (503, "server", True)):
-            exc = urllib.error.HTTPError(url, status, "x", {}, None)
+            exc = urllib.error.HTTPError(url, status, "x", {}, io.BytesIO(b""))  # fp=None breaks close() on 3.9
             self.addCleanup(exc.close)
             cases.append((exc, code, retry))
         for exc, code, retry in cases:
