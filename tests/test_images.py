@@ -29,6 +29,8 @@ import io
 import json
 import os
 import signal
+import socket
+import socketserver
 import sys
 import threading
 import time
@@ -137,6 +139,94 @@ class Registry(ThreadingHTTPServer):
         self._thread.join(5)
 
 
+class _ApiHandler(BaseHTTPRequestHandler):
+    """The Engine API's image document, `?manifests=1` included."""
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        srv = self.server
+        srv.requests.append(self.path)
+        if srv.status != 200:
+            self.send_response(srv.status)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        body = json.dumps({"Id": srv.image_id, "Size": srv.content,
+                           "Manifests": srv.manifests}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class _UnixHTTPServer(ThreadingHTTPServer):
+    """An HTTP server on an AF_UNIX socket: exactly how the Docker Engine API
+    is reached on a local daemon (DOCKER_HOST=unix://…, /var/run/docker.sock)."""
+
+    daemon_threads = True
+    address_family = socket.AF_UNIX
+
+    def server_bind(self):
+        # no host/port to canonicalise: the address is a path
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = "unix", 0
+
+
+class EngineApi:
+    """A fake Docker Engine API on a unix socket in a temp dir.
+
+    It answers `GET /images/<ref>/json?manifests=1` with the document a real
+    Docker 29 daemon on the containerd store sends: `Size` is the *compressed*
+    content, and `Manifests[].ImageData.Size.Unpacked` is the unpacked snapshot
+    size — the number `docker image inspect` never carries.
+    """
+
+    def __init__(self, unpacked=None, content=1024, available=True, status=200,
+                 image_id=None, name=None):
+        self.dir = TMP / f"engine-api-{time.time_ns()}"
+        self.dir.mkdir()
+        self.path = str(self.dir / (name or "docker.sock"))
+        self.image_id = image_id or "sha256:" + "0" * 64
+        self.server = _UnixHTTPServer(self.path, _ApiHandler)
+        self.server.requests = []
+        self.server.status = status
+        self.server.content = content
+        self.server.image_id = self.image_id
+        manifest = {"ID": self.image_id, "Kind": "image", "Available": available,
+                    "Size": {"Content": content,
+                             "Total": content + (unpacked if available and unpacked else 0)}}
+        if available and unpacked:
+            manifest["ImageData"] = {"Platform": {"os": "linux", "architecture": "amd64"},
+                                     "Size": {"Unpacked": unpacked}}
+        self.server.manifests = [manifest]
+
+    @property
+    def host(self):
+        """The DOCKER_HOST that points a plain `docker` at this socket."""
+        return "unix://" + self.path
+
+    @property
+    def requests(self):
+        return self.server.requests
+
+    def start(self):
+        self._thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self._thread.start()
+        return self
+
+    def stop(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self._thread.join(5)
+        try:
+            os.unlink(self.path)
+        except OSError:
+            pass
+
+
 # The Docker client as far as the launcher is concerned. Every call is
 # recorded as "<socket|main> <command> …"; the answers come from the env.
 FAKE_DOCKER = r"""#!{python}
@@ -184,6 +274,8 @@ MAIN_ID = os.environ.get("FAKE_ID", "sha256:" + "0" * 64)
 LOADED_ID = os.environ.get("FAKE_LOADED_ID", "sha256:" + "f" * 64)
 REF = os.environ.get("FAKE_REF", "")
 SIZE = int(os.environ.get("FAKE_SIZE", "1024"))
+CLASSIC_DRIVER_STATUS = os.environ.get(
+    "FAKE_CLASSIC_STATUS", '[["Backing Filesystem","extfs"],["Supports d_type","true"]]')
 TAG_PREFIX = "b70-local/"
 
 
@@ -238,6 +330,15 @@ def fail(text, rc=1):
 
 
 if cmd == "info":
+    fmt = args[args.index("--format") + 1] if "--format" in args else ""
+    if "DriverStatus" in fmt:
+        # Which store that daemon keeps images in: Docker 29's containerd store
+        # reports ["driver-type","io.containerd.snapshotter.v1"], a legacy
+        # graphdriver reports its own pairs and no driver-type. The isolated
+        # EXL3 daemon is on classic overlay2, the main one is FAKE_DRIVER_STATUS.
+        say(env("FAKE_ISOLATED_DRIVER_STATUS" if sock else "FAKE_DRIVER_STATUS",
+                CLASSIC_DRIVER_STATUS) + "\n")
+        finish(0)
     root = env("FAKE_ROOT")
     if sock or not root:
         finish(1)
@@ -263,29 +364,15 @@ if cmd == "image":
                  int(env("FAKE_IDENTITY_RC")))
         ident = dae["images"][found]
         if "json" in fmt:
-            doc = {"Id": found, "RepoTags": [n for n, i in dae["tags"].items() if i == found],
-                   "Size": ident["size"],
-                   "RootFS": {"Type": "layers", "Layers": ident["layers"]},
-                   "Config": ident["config"]}
-            if not sock and env("FAKE_CONTAINERD") == "1":
-                # Docker 29's default store: `Size` above is only the compressed
-                # content, and the unpacked snapshots are reported per manifest.
-                # FAKE_AVAILABLE=0 is an image whose snapshots were pruned (it can
-                # still be exported, so nothing here says how big it is unpacked).
-                unpacked = int(env("FAKE_UNPACKED", "0"))
-                if env("FAKE_AVAILABLE", "1") == "1":
-                    manifest = {"ID": found, "Kind": "image", "Available": True,
-                                "Size": {"Content": ident["size"],
-                                         "Total": ident["size"] + unpacked},
-                                "ImageData": {"Platform": {"os": "linux",
-                                                           "architecture": "amd64"},
-                                              "Size": {"Unpacked": unpacked}}}
-                else:
-                    manifest = {"ID": found, "Kind": "image", "Available": False,
-                                "Size": {"Content": ident["size"],
-                                         "Total": ident["size"]}}
-                doc["Manifests"] = [manifest]
-            say(json.dumps(doc) + "\n")
+            # exactly what the real CLI prints: no "Manifests" — `docker image
+            # inspect` has no --manifests flag, so the unpacked snapshot size is
+            # not in this document whatever the store is (see the fake Engine
+            # API below, which is where Docker does answer it).
+            say(json.dumps({"Id": found,
+                            "RepoTags": [n for n, i in dae["tags"].items() if i == found],
+                            "Size": ident["size"],
+                            "RootFS": {"Type": "layers", "Layers": ident["layers"]},
+                            "Config": ident["config"]}) + "\n")
         elif "{{.Size}}" in fmt:
             say(found + " " + str(ident["size"]) + "\n")
         else:
@@ -487,6 +574,16 @@ class TestReferenceParsing(unittest.TestCase):
         self.assertFalse(images.verdict(4 * GIB, total=None, free=None)["known"])
 
 
+def _cold_image_caches():
+    """Every per-image cache back to empty: a size probed by an earlier test, a
+    probe still in flight, and the store type `docker info` reported. Asked by
+    name because they are private — a cache that is not there yet is simply
+    cold, and a renamed one is found again by the tests that need it."""
+    with images._LOCK:
+        for name in ("_SIZE_CACHE", "_PENDING", "_STORE_CACHE"):
+            getattr(images, name, {}).clear()
+
+
 class ImageCase(LauncherStateCase):
     def setUp(self):
         super().setUp()
@@ -495,9 +592,7 @@ class ImageCase(LauncherStateCase):
         self.addCleanup(self.registry.stop)
         self.image = (f"127.0.0.1:{self.registry.server_port}/{self.registry.repo}"
                       f":1@sha256:{'b' * 64}")
-        with images._LOCK:      # each test starts from a cold cache
-            images._SIZE_CACHE.clear()
-            images._PENDING.clear()
+        _cold_image_caches()    # each test starts from a cold cache
 
     def _probe(self, wait=8.0):
         """Let `images` reach this test's own registry for the whole test."""
@@ -1063,64 +1158,98 @@ class TestLocalCopy(ImageCase):
         return [call.split(" ")[0] for call in self._calls(docker, sock)]
 
 
-# ================ what a copy writes: the unpacked layers, not the compressed ones
+# ===== what a copy writes: the unpacked layers, never the source's compressed size
 
 class TestTheCopyWritesUnpackedBytes(ImageCase):
-    """A copy's disk cost is the unpacked size, whatever the source store calls
-    the image's size.
+    """A copy's disk cost is the unpacked size, and only the Engine API says it.
 
-    Measured live (Docker 29.1.3, main store = containerd image store, the
-    isolated EXL3 dockerd on classic overlay2):
+    Verified live on the B70 desktop (Docker 29.1.3, client and server API 1.52,
+    main store = containerd image store, the isolated EXL3 dockerd on classic
+    overlay2), for ghcr.io/sergiiob/exl3xpu-mixedk@sha256:933eda54…:
 
-      ``docker image inspect --format '{{.Size}}'``  7782324675   (compressed content)
-      ``docker image ls`` / ``docker system df -v``       31.8GB   (content + snapshots)
-      so ``docker save | docker load`` writes          ~24 GB    (the unpacked layers)
+      ``docker image inspect --format '{{.Size}}'``              7782324675  compressed
+      ``docker image inspect --format '{{json .Manifests}}'``           null  the CLI has
+                                                                             no --manifests
+      ``docker image ls --tree``                          31.8GB  7.78GB  humanised only
+      ``GET /v1.52/images/<ref>/json?manifests=1``   Size 7782324675,
+                             Manifests[0].ImageData.Size.Unpacked 23985549312  (22.3 GiB)
+      ``GET /v1.52/images/json?manifests=1``         list Size 31767873987  content+snapshots
+      ``docker info --format '{{json .DriverStatus}}'``
+                        [["driver-type","io.containerd.snapshotter.v1"]]
 
-    The launcher used to read the first number and print it as the copy's cost:
-    7.2 GiB of a 34.5 GiB store, verdict "it fits" — while the copy needs ~24 GB
-    and would leave ~10.5 GB, under the 10% floor of a 214 GB disk."""
+    So the copy needs 22.3 GiB of a 34.5 GiB store, leaves 12.1 GiB, and the
+    floor (max(10 GiB, 10% of a 214 GB disk) = 21.4 GB) says no. The launcher
+    printed the 7.2 GiB compressed size as the cost and said yes."""
 
     SOCK = "/run/le-images-exl3.sock"
     COPY = {"FAKE_IMAGE": "1", "FAKE_ISOLATED_IMAGE": "0"}
-    CONTENT = 7782324675                  # what inspect says on a containerd store
-    UNPACKED = 24017675325                # what list says (31.8GB) minus that
-    DISK_TOTAL = 214_000_000_000          # the EXL3 store's disk, in bytes
+    CONTENT = 7782324675                  # inspect Size on a containerd store
+    UNPACKED = 23985549312                # the API's Manifests[0].ImageData.Size.Unpacked
+    LIST_SIZE = 31767873987               # the API's image list Size: content + unpacked
+    DISK_TOTAL = 214_000_000_000          # the EXL3 store's disk
     DISK_FREE = int(34.5 * GIB)           # …with 34.5 GiB free
-    FLOOR = 21_400_000_000               # 10% of it: more than 10 GiB
+    FLOOR = 21_400_000_000                # 10% of it: more than 10 GiB
 
-    def _copy(self, **env):
+    CONTAINERD = '[["driver-type","io.containerd.snapshotter.v1"]]'
+    CLASSIC = '[["Backing Filesystem","extfs"],["Supports d_type","true"]]'
+
+    def _api(self, **kwargs):
+        """A fake Engine API on a unix socket, and DOCKER_HOST pointing at it."""
+        api = EngineApi(**kwargs).start()
+        self.addCleanup(api.stop)
+        self._env(DOCKER_HOST=api.host)
+        return api
+
+    def _env(self, **env):
+        patch = mock.patch.dict(os.environ, env)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def _copy(self, driver_status=None, **env):
         """The copy source, read out of a fake Docker whose main store is the
-        one the bug was measured on."""
-        self._fake_docker(**dict(self.COPY, **env))
+        one the bug was measured on. Its `docker info` names the store type; its
+        `docker image inspect` is the real CLI's document, with no Manifests."""
+        self._fake_docker(**dict(self.COPY, FAKE_DRIVER_STATUS=driver_status or self.CONTAINERD,
+                                 **env))
         return images.copy_source(self.image, self.SOCK)
 
+    def _facts(self, copy, free=None):
+        self._disk(total=self.DISK_TOTAL, free=self.DISK_FREE if free is None else free)
+        return images.plan(self.image, self.SOCK, copy=copy,
+                           fallback_root=str(TMP / "exl3-docker"))
+
     def test_a_containerd_store_source_costs_its_unpacked_layers(self):
-        copy = self._copy(FAKE_SIZE=str(self.CONTENT), FAKE_CONTAINERD="1",
-                          FAKE_UNPACKED=str(self.UNPACKED))
+        # the fixture is the measurement: the list's Size is content + unpacked
+        self.assertEqual(self.CONTENT + self.UNPACKED, self.LIST_SIZE)
+        api = self._api(unpacked=self.UNPACKED, content=self.CONTENT)
+        copy = self._copy(FAKE_SIZE=str(self.CONTENT))
+        self.assertEqual(images.store_kind(""), "containerd",
+                         "the store type was not read from `docker info`")
         self.assertEqual(copy["unpacked_bytes"], self.UNPACKED)
-        self.assertTrue(copy["exact"], "Docker reported the snapshots: that is a measurement")
+        self.assertTrue(copy["exact"], "the API reported the snapshots: that is a measurement")
         self.assertEqual(copy["size_bytes"], self.CONTENT, "the compressed content is still reported")
-        self._disk(total=self.DISK_TOTAL, free=self.DISK_FREE)
-        facts = images.plan(self.image, self.SOCK, copy=copy, fallback_root=str(TMP / "exl3-docker"))
+        self.assertEqual(api.requests,
+                         [f"/images/{self.image}/json?manifests=1"],
+                         "the API was not asked for the manifests over the daemon's socket")
+        facts = self._facts(copy)
         self.assertEqual(facts["need_bytes"], self.UNPACKED)
         self.assertFalse(facts["estimate"])
         self.assertEqual(facts["floor_bytes"], self.FLOOR)
         self.assertEqual(facts["after_bytes"], self.DISK_FREE - self.UNPACKED)
-        self.assertFalse(facts["ok"], "about 24 GB of a 34.5 GiB store leaves under the floor")
+        self.assertFalse(facts["ok"], "22.3 GiB of a 34.5 GiB store leaves under the floor")
         message = le.image_not_pulled(self.image, "qwen38-27b", "exl3", facts=facts,
                                       target_sock=self.SOCK).message
-        self.assertIn("writes about " + le.human_bytes(self.UNPACKED), message)
-        self.assertIn("unpacked", message)
+        self.assertIn("writes about " + le.human_bytes(self.UNPACKED) + " unpacked", message)
         self.assertIn("under the", message)          # the floor it would cross
         self.assertNotIn("Docker's own size", message)
         self.assertNotIn(le.human_bytes(self.CONTENT), message,
-                        "the compressed content was shown as the disk cost")
+                         "the compressed content was shown as the disk cost")
 
     def test_a_copy_that_would_cross_the_floor_is_refused_with_the_live_numbers(self):
+        self._api(unpacked=self.UNPACKED, content=self.CONTENT)
         self._disk(total=self.DISK_TOTAL, free=self.DISK_FREE)
         rid, docker = self._launch(dict(self.COPY, FAKE_SIZE=str(self.CONTENT),
-                                        FAKE_CONTAINERD="1",
-                                        FAKE_UNPACKED=str(self.UNPACKED)),
+                                        FAKE_DRIVER_STATUS=self.CONTAINERD),
                                    sock=self.SOCK, pull=True)
         entry = _wait(lambda: self._entry(rid).get("error_code") and self._entry(rid))
         self.assertIsNotNone(entry, "the launch never answered")
@@ -1135,13 +1264,15 @@ class TestTheCopyWritesUnpackedBytes(ImageCase):
                          "a refused copy must not stream a byte")
 
     def test_a_classic_store_source_is_unchanged(self):
-        """overlay2's ``Size`` *is* the unpacked layers, and there is no
-        manifest list: the number stays exact and nothing says "estimate"."""
-        copy = self._copy(FAKE_SIZE=str(24 * GIB))
+        """overlay2's ``Size`` *is* the unpacked layers, so a classic source is
+        measured exactly and never touches the API: the number stays exact and
+        nothing says "estimate"."""
+        copy = self._copy(driver_status=self.CLASSIC, FAKE_SIZE=str(24 * GIB))
+        self.assertEqual(images.store_kind(""), "classic",
+                         "the store type was not read from `docker info`")
         self.assertEqual(copy["unpacked_bytes"], 24 * GIB)
         self.assertTrue(copy["exact"])
-        self._disk(total=self.DISK_TOTAL, free=60 * GIB)
-        facts = images.plan(self.image, self.SOCK, copy=copy, fallback_root=str(TMP / "exl3-docker"))
+        facts = self._facts(copy, free=60 * GIB)
         self.assertEqual(facts["need_bytes"], 24 * GIB)
         self.assertFalse(facts["estimate"])
         self.assertTrue(facts["ok"])
@@ -1150,21 +1281,19 @@ class TestTheCopyWritesUnpackedBytes(ImageCase):
         self.assertIn("writes about 24.0 GiB unpacked", message)
         self.assertNotIn("estimate", message)
 
-    def test_an_unreadable_unpacked_size_says_it_is_an_estimate(self):
-        """A containerd-store image whose snapshots are gone can still be
-        exported, but no daemon knows how big it is unpacked. Then the number is
-        the documented four-times-compressed estimate — said out loud, never
-        the compressed content passed off as the disk cost."""
-        content = 4 * GIB
-        copy = self._copy(FAKE_SIZE=str(content), FAKE_CONTAINERD="1",
-                          FAKE_AVAILABLE="0")
+    def test_a_containerd_store_without_a_socket_falls_back_to_the_estimate(self):
+        """No socket to ask (an isolated daemon reached some other way, a rootless
+        socket the launcher cannot see): the number is the documented
+        four-times-compressed estimate — said out loud, never the compressed
+        content passed off as the disk cost."""
+        self._env(DOCKER_HOST="unix://" + str(TMP / "no-such-docker.sock"))
+        copy = self._copy(FAKE_SIZE=str(4 * GIB))
         self.assertEqual(copy["unpacked_bytes"], 16 * GIB)
         self.assertFalse(copy["exact"])
-        self._disk(total=200 * GIB, free=100 * GIB)
-        facts = images.plan(self.image, self.SOCK, copy=copy, fallback_root=str(TMP / "exl3-docker"))
+        facts = self._facts(copy, free=100 * GIB)
         self.assertTrue(facts["estimate"])
         self.assertEqual(facts["need_bytes"], 16 * GIB)
-        self.assertEqual(facts["compressed_bytes"], content)
+        self.assertEqual(facts["compressed_bytes"], 4 * GIB)
         message = le.image_not_pulled(self.image, "qwen38-27b", "exl3", facts=facts,
                                       target_sock=self.SOCK).message
         self.assertIn("about 16.0 GiB", message)
@@ -1172,20 +1301,59 @@ class TestTheCopyWritesUnpackedBytes(ImageCase):
         self.assertIn("four times the 4.0 GiB", message)
         self.assertNotIn("Docker's own size", message)
 
+    def test_a_containerd_store_whose_snapshots_are_gone_says_it_is_an_estimate(self):
+        """The API answers, but this image is not unpacked here (`Available:
+        false`, no `ImageData`): there is no figure to read, so it is estimated
+        and labelled."""
+        self._api(unpacked=None, available=False, content=4 * GIB)
+        copy = self._copy(FAKE_SIZE=str(4 * GIB))
+        self.assertEqual(copy["unpacked_bytes"], 16 * GIB)
+        self.assertFalse(copy["exact"])
+        message = le.image_not_pulled(self.image, "qwen38-27b", "exl3",
+                                      facts=self._facts(copy, free=100 * GIB),
+                                      target_sock=self.SOCK).message
+        self.assertIn("about 16.0 GiB", message)
+        self.assertIn("estimate", message)
+
+    def test_a_remote_docker_host_is_never_reached_over_a_local_socket(self):
+        """`DOCKER_HOST=tcp://…` means the daemon is on another computer: there
+        is no socket to open, so the copy is estimated — a 7.2 GiB compressed
+        size is never reported as 7.2 GiB of disk."""
+        self._env(DOCKER_HOST="tcp://127.0.0.1:1", DOCKER_CONTEXT="")
+        self.assertIsNone(images.engine_socket(""), "a remote daemon was reached locally")
+        copy = self._copy(FAKE_SIZE=str(self.CONTENT))
+        self.assertFalse(copy["exact"], "the copy was called exact without a measurement")
+        self.assertGreater(copy["unpacked_bytes"], self.CONTENT * 2,
+                           "the compressed size was used as the disk cost")
+
+    def test_the_engine_api_socket_is_the_daemon_the_launcher_talks_to(self):
+        """The socket the API is read from: the isolated daemon's own socket, or
+        DOCKER_HOST's unix path, or /var/run/docker.sock — never a remote one."""
+        self.assertEqual(images.engine_socket("/run/le-images-exl3.sock"),
+                         "/run/le-images-exl3.sock")
+        self.assertEqual(images.engine_socket("unix:///run/other.sock"), "/run/other.sock")
+        self.assertEqual(images.engine_socket("", {}), "/var/run/docker.sock")
+        self.assertEqual(images.engine_socket("", {"DOCKER_HOST": "unix:///run/d.sock"}),
+                         "/run/d.sock")
+        self.assertIsNone(images.engine_socket("", {"DOCKER_HOST": "tcp://10.0.0.2:2375"}))
+        self.assertIsNone(images.engine_socket("", {"DOCKER_HOST": "ssh://lab"}))
+        self.assertIsNone(images.engine_socket("", {"DOCKER_CONTEXT": "remote-lab"}))
+        self.assertEqual(images.engine_socket("", {"DOCKER_CONTEXT": "default"}), "/var/run/docker.sock")
+        self.assertIsNone(images.engine_socket("tcp://10.0.0.2:2375"))
+
     def test_the_copy_progress_counts_the_stream_not_the_unpacked_size(self):
         """Two different quantities, one copy: the stream is what `save` exports
         (the compressed blobs on a containerd store), the disk cost is what
         `load` unpacks. A percentage against the snapshots would never reach
         100%."""
+        self._api(unpacked=self.UNPACKED, content=self.CONTENT)
         self._disk(total=self.DISK_TOTAL, free=60 * GIB)
-        copy = self._copy(FAKE_SIZE=str(self.CONTENT), FAKE_CONTAINERD="1",
-                          FAKE_UNPACKED=str(self.UNPACKED))
+        copy = self._copy(FAKE_SIZE=str(self.CONTENT))
         # the disk side of the same fixture: what the copy writes is the snapshots
         self.assertEqual(images.plan(self.image, self.SOCK, copy=copy)["need_bytes"], self.UNPACKED)
         streamed = 40 << 20                   # 40 MiB of a 7.2 GiB export
         rid, _docker = self._launch(dict(self.COPY, FAKE_SIZE=str(self.CONTENT),
-                                         FAKE_CONTAINERD="1",
-                                         FAKE_UNPACKED=str(self.UNPACKED),
+                                         FAKE_DRIVER_STATUS=self.CONTAINERD,
                                          FAKE_SAVE_CHUNKS="40",
                                          FAKE_SAVE_CHUNK_BYTES=str(1 << 20)),
                                     sock=self.SOCK, pull=True)

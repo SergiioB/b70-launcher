@@ -216,8 +216,8 @@ def pull_cost(facts):
     if copy_from is not None and unpacked and facts.get("estimate"):
         out.append(f"Copying it into that store writes about {human_bytes(unpacked)} unpacked "
                    "(estimate"
-                   + (f": about four times the {human_bytes(compressed)} Docker already "
-                      "holds compressed" if compressed else "")
+                   + (f": about four times the {human_bytes(compressed)} Docker reports for "
+                      "the image" if compressed else "")
                    + ").")
     elif copy_from is not None and unpacked:
         out.append(f"Copying it into that store writes about {human_bytes(unpacked)} unpacked.")

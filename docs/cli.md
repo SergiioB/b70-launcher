@@ -229,9 +229,11 @@ it. When that store is the isolated EXL3 daemon's own and the same pinned
 digest already sits in the main Docker store, the image is copied (`docker save
 | docker load`, shown as `pulling image … copied`) instead of downloaded, and
 the space it needs is what that copy writes — the unpacked layers Docker
-reports for it, not the compressed size a containerd-store source advertises
-(`unpacked_bytes`; the four-times estimate, labelled, only when that cannot be
-read). That
+reports for it, not the compressed size a containerd-store source advertises.
+The store type and the unpacked size come from the daemon itself (its `docker
+info` `DriverStatus`, and its Engine API's `?manifests=1` document over the unix
+socket); `docker image inspect` does not carry the figure. When it cannot be
+read the four-times estimate is shown, labelled as one. That
 dockerd is only up during a launch, so when it was not running yet the question
 comes from the entry instead: `b70 launch` shows the same numbers and, on a yes,
 relaunches with `--pull`. A pull or copy that would leave the store under

@@ -19,15 +19,23 @@ The numbers are measured, not assumed:
   store: an image `docker images` lists there is invisible to the isolated
   daemon, and saying "it is not on this computer" would be false;
 * what a copy *writes* is the unpacked size, which is not the size the source
-  daemon advertises. On the legacy graphdrivers ``docker image inspect``'s
-  ``Size`` is the unpacked layers; on the containerd image store (the default
-  since Docker 29) the same field is only the compressed content, and the
-  unpacked snapshots are reported per manifest as
-  ``Manifests[].ImageData.Size.Unpacked``. The copy streams compressed blobs
-  (so its progress counts those) but ``docker load`` unpacks them (so the disk
-  check counts the snapshots) — reading one as the other is how a 24 GiB copy
-  gets described as 7.2 GiB. When the unpacked figure cannot be read the plan
-  falls back to the estimate above and every sentence says it is one.
+  daemon advertises, and the two stores disagree about what ``Size`` means. On
+  the legacy graphdrivers ``docker image inspect``'s ``Size`` is the unpacked
+  layers. With the containerd image store (the default since Docker 29) the
+  same field is only the compressed content, so the unpacked snapshots have to
+  come from somewhere else: the Engine API's
+  ``GET /images/<ref>/json?manifests=1`` over the daemon's unix socket, where
+  ``Manifests[].ImageData.Size.Unpacked`` is Docker's own figure. The CLI
+  cannot answer this — `docker image inspect` never prints ``Manifests``, and
+  there is no ``--manifests`` flag — so the store type is read from
+  ``docker info``'s ``DriverStatus`` (``io.containerd.snapshotter.v1``), never
+  inferred from a missing field. The copy streams compressed blobs (so its
+  progress counts those) but ``docker load`` unpacks them (so the disk check
+  counts the snapshots) — reading one as the other is how a 22.3 GiB copy gets
+  described as 7.2 GiB. When the unpacked figure cannot be read (no socket, a
+  remote ``DOCKER_HOST``, an API that will not answer) the plan falls back to
+  the estimate above and every sentence says it is one: a containerd store's
+  ``Size`` is never passed off as the space a copy takes.
 
 Nothing here raises for a missing network or a Docker that will not answer: a
 caller that only wants a number gets ``None`` and says "unknown". The registry
@@ -36,9 +44,12 @@ so a request thread is never parked on the internet; results are cached per
 image for ``SIZE_TTL_S``.
 """
 import hashlib
+import http.client
 import json
+import os
 import re
 import shutil
+import socket
 import subprocess
 import threading
 import time
@@ -66,9 +77,14 @@ HTTP_TIMEOUT_S = 6
 SIZE_TTL_S = 6 * 3600        # a digest's size never changes
 FAIL_TTL_S = 300             # ask again in five minutes after a failed probe
 USER_AGENT = "b70-launcher"
+DEFAULT_SOCKET = "/var/run/docker.sock"   # what a `docker` with no -H talks to
+CONTAINERD_MARKER = "io.containerd.snapshotter"   # in `docker info` DriverStatus
+STORE_TTL_S = 300            # a daemon's store type does not change under it
+STORE_UNKNOWN_TTL_S = 60     # … but a daemon that would not say is asked again
 
 _SIZE_CACHE = {}             # image reference -> (epoch, {"compressed_bytes", …} | None, ttl)
 _PENDING = {}                # image reference -> (the probe thread, when it started)
+_STORE_CACHE = {}            # socket -> (epoch, "containerd" | "classic" | None, ttl)
 _LOCK = threading.Lock()
 
 
@@ -403,8 +419,8 @@ def has_image(image, sock="", timeout=15):
 
 
 def _manifest_unpacked(manifests):
-    """The unpacked snapshot bytes of the image manifests of a containerd-store
-    inspect document.
+    """The unpacked snapshot bytes of an image's manifests (Engine API
+    ``Manifests``).
 
     Each entry describes one platform manifest. Only the ones that are images
     *and* present here contribute (``Kind == "image"``, ``Available``): the
@@ -424,32 +440,126 @@ def _manifest_unpacked(manifests):
     return total
 
 
-def _unpacked_from_doc(doc):
-    """``(bytes, exact)`` of the space an image takes unpacked, from its own
-    inspect document, or ``(None, False)`` when it does not say.
+def _strings(value):
+    """Every string in a JSON value, however it is nested (a DriverStatus is a
+    list of pairs, and one daemon's answer is shaped differently from another's)."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, list):
+        for item in value:
+            yield from _strings(item)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            yield str(key)
+            yield from _strings(item)
 
-    Two stores answer the same field differently:
 
-    * legacy graphdrivers (overlay2, …): ``Size`` *is* the unpacked layers, so
-      it is exact;
-    * the containerd image store: ``Size`` is the compressed content only, and
-      the unpacked snapshots live in ``Manifests[].ImageData.Size.Unpacked``.
-      A manifest list carries one per platform, so they are summed — that is
-      what `docker save` exports here.
+def store_kind(sock="", timeout=8):
+    """``"containerd"``, ``"classic"`` or None (that daemon would not say).
 
-    Nothing here ever returns the compressed content as the unpacked size.
-    When a containerd-store image has no snapshot figure (its snapshots were
-    pruned) the answer is None, and the caller estimates."""
-    if not isinstance(doc, dict):
-        return None, False
-    content = _int(doc.get("Size"))
-    manifests = doc.get("Manifests")
-    if isinstance(manifests, list) and manifests:
-        unpacked = _manifest_unpacked(manifests)
-        return (unpacked, True) if unpacked else (None, False)
-    if content:
-        return content, True
-    return None, False
+    With the containerd image store — the default on a fresh Docker 29 —
+    ``docker info``'s ``DriverStatus`` carries
+    ``["driver-type","io.containerd.snapshotter.v1"]``; a daemon on the legacy
+    graphdrivers reports its own pairs (Backing Filesystem, Native Overlay
+    Diff, …) and no driver-type.
+
+    The image document cannot answer this. `docker image inspect` never prints
+    ``Manifests`` (the CLI has no ``--manifests`` flag) whatever the store is,
+    so a missing field there says nothing — asking the daemon which store it
+    uses is the only honest way to read its ``Size``."""
+    key = str(sock or "")
+    with _LOCK:
+        hit = _STORE_CACHE.get(key)
+        if hit and time.time() - hit[0] < hit[2]:
+            return hit[1]
+    kind = None
+    try:
+        result = subprocess.run(_docker_cmd(sock) + ["info", "--format", "{{json .DriverStatus}}"],
+                                capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        result = None
+    if result is not None and result.returncode == 0:
+        try:
+            pairs = json.loads(result.stdout or "null")
+        except ValueError:
+            pairs = None
+        if isinstance(pairs, list) and pairs:
+            flat = " ".join(_strings(pairs))
+            kind = "containerd" if CONTAINERD_MARKER in flat else "classic"
+    ttl = STORE_TTL_S if kind else STORE_UNKNOWN_TTL_S
+    with _LOCK:
+        _STORE_CACHE[key] = (time.time(), kind, ttl)
+    return kind
+
+
+def engine_socket(sock="", environ=None):
+    """The unix socket the Engine API of that daemon answers on, or None.
+
+    ``sock`` is what the launcher passes to the docker CLI: an isolated daemon
+    names its own socket (``/run/…sock`` or ``unix:///run/…sock``), and the
+    default daemon is ``DOCKER_HOST``'s unix path or ``/var/run/docker.sock``.
+    A daemon reached some other way — ``tcp://``, ``ssh://``, or a named docker
+    context — is never reached over a local socket: there is no file to open,
+    and the caller falls back to its estimate."""
+    env = os.environ if environ is None else environ
+    sock = str(sock or "").strip()
+    if sock:
+        if sock.startswith("unix://"):
+            return sock[len("unix://"):] or None
+        return None if "://" in sock else sock
+    context = str(env.get("DOCKER_CONTEXT") or "").strip()
+    if context and context != "default":
+        return None
+    host = str(env.get("DOCKER_HOST") or "").strip()
+    if host:
+        return (host[len("unix://"):] or None) if host.startswith("unix://") else None
+    return DEFAULT_SOCKET
+
+
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    """http.client over an AF_UNIX socket: the Docker Engine API's transport."""
+
+    def __init__(self, path, timeout=HTTP_TIMEOUT_S):
+        super().__init__("localhost", timeout=timeout)
+        self._path = path
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self._path)
+
+
+def api_unpacked(image, sock="", timeout=HTTP_TIMEOUT_S):
+    """The unpacked snapshot bytes of ``image``, asked of the daemon's own
+    Engine API, or None.
+
+    ``GET /images/<ref>/json?manifests=1`` carries
+    ``Manifests[].ImageData.Size.Unpacked``, which is the only place Docker
+    says how much space the unpacked layers take on a containerd store — the
+    ``Size`` of the same document (and of `docker image inspect`) is the
+    compressed content. Without the query parameter the field is not sent; the
+    CLI has no flag for it at all.
+
+    Nothing here raises: no socket, a closed one, a non-unix daemon, a 404 for
+    an image the store no longer holds — all answer None, and the caller says
+    "estimate"."""
+    path = engine_socket(sock)
+    if not path:
+        return None
+    url = f"/images/{urllib.parse.quote(str(image), safe=':@/')}/json?manifests=1"
+    connection = _UnixHTTPConnection(path, timeout=timeout)
+    try:
+        connection.request("GET", url, headers={"User-Agent": USER_AGENT})
+        response = connection.getresponse()
+        if response.status != 200:
+            return None
+        doc = json.loads(response.read(4 << 20) or b"null")
+    except (OSError, http.client.HTTPException, ValueError):
+        return None
+    finally:
+        connection.close()
+    return (_manifest_unpacked((doc or {}).get("Manifests") if isinstance(doc, dict) else None)
+            or None)
 
 
 def disk_cost(image, sock="", timeout=20):
@@ -458,17 +568,27 @@ def disk_cost(image, sock="", timeout=20):
 
     ``unpacked_bytes`` is the number the disk check must use — ``docker save |
     docker load`` unpacks every layer into the receiving store, whatever the
-    source store says the image "is". ``content_bytes`` is what the daemon
-    holds compressed (the bytes the export stream carries, and on a containerd
-    store the same quantity as the registry's compressed size): it is shown
-    only when ``exact`` is false and the estimate needs saying out loud."""
-    doc = _inspect_doc(image, sock, timeout=timeout)
-    content = _int((doc or {}).get("Size"))
-    found, exact = _unpacked_from_doc(doc)
-    if found is None:
-        return {"unpacked_bytes": unpacked_estimate(content), "exact": False,
-                "content_bytes": content}
-    return {"unpacked_bytes": found, "exact": bool(exact), "content_bytes": content}
+    source store says the image "is":
+
+    * containerd store: the Engine API's ``Unpacked`` (exact), else the
+      documented four-times estimate, flagged;
+    * legacy graphdriver: the image's ``Size``, which *is* the unpacked layers;
+    * store unknown (`docker info` would not say): the estimate, flagged.
+
+    ``content_bytes`` is what the daemon holds compressed — the bytes the export
+    stream carries, and on a containerd store the same quantity as the
+    registry's compressed size. It is shown only when ``exact`` is false and the
+    estimate has to be said out loud, and it is never reported as the disk cost."""
+    content = _int((_inspect_doc(image, sock, timeout=timeout) or {}).get("Size"))
+    kind = store_kind(sock)
+    if kind == "containerd":
+        unpacked = api_unpacked(image, sock)
+        return {"unpacked_bytes": unpacked or unpacked_estimate(content),
+                "exact": bool(unpacked), "content_bytes": content}
+    if kind == "classic" and content:
+        return {"unpacked_bytes": content, "exact": True, "content_bytes": content}
+    return {"unpacked_bytes": unpacked_estimate(content), "exact": False,
+            "content_bytes": content}
 
 
 def copy_source(image, target_sock, main_sock="", timeout=15):
@@ -481,7 +601,8 @@ def copy_source(image, target_sock, main_sock="", timeout=15):
 
     ``unpacked_bytes`` is what the copy will write into the receiving store and
     ``exact`` says whether Docker measured it (see :func:`disk_cost`);
-    ``size_bytes`` is only the source daemon's own ``Size``."""
+    ``size_bytes`` is only the source daemon's own ``Size``, which on a
+    containerd store is the compressed content."""
     if not target_sock:
         return None
     found = has_image(image, main_sock, timeout=timeout)
