@@ -765,13 +765,94 @@ def _detect_map(client):
         return {}
 
 
+# ── model views: one row per model, shared by `list` and the picker ──────
+
+ENGINE_SHORT = {"openvino": "OpenVINO", "vllm": "vLLM", "llamacpp": "llama.cpp",
+                "exl3": "EXL3", "strata": "Strata"}  # same words as the desktop app
+STATE_PAINT = {"run": lambda s: bold(green(s)), "ready": green, "download": cyan,
+               "need": yellow, "setup": yellow, "none": dim, "hold": dim}
+STATE_WIDTH = 13  # "setup needed" / "needs 2 GPUs" fit
+
+
+def engine_name(recipes, eng):
+    if eng in ENGINE_SHORT:
+        return ENGINE_SHORT[eng]
+    meta = engines_by_id(recipes).get(eng, {})
+    return meta.get("tag") or meta.get("label") or eng
+
+
+def _held(rec):
+    return bool((rec.get("operator_hold") or "").strip())
+
+
+def _running_ids(st):
+    return {e["id"] for e in st.get("running", [])
+            if e.get("id") and e.get("status") in ("running", "starting")}
+
+
+def _engine_state(st, matches, model, eng):
+    """(key, label): what stands between the user and launching this recipe."""
+    rec = model["recipes"][eng]
+    det = matches.get(model["id"], {}).get(eng, {})
+    if _held(rec):
+        return "hold", "on hold"
+    if det.get("needs") and not det.get("detected"):
+        return "setup", "setup needed"
+    need = len(default_gpus(rec))
+    usable = [c for c in _preflight_cards(st.get("preflight")) if c["b70"] and c["accessible"]]
+    if need > 1 and len(usable) < need:
+        return "need", f"needs {need} GPUs"
+    if det.get("detected"):
+        return "ready", "ready"
+    if (rec.get("download") or {}).get("repo"):
+        return "download", "download"
+    return "none", "not on disk"
+
+
+def _short_name(model):
+    """Name without its family prefix: "Qwen3.8-27B SC5" under "Qwen3.8-27B" -> "SC5"."""
+    name, fam = model.get("name") or model["id"], model.get("family") or ""
+    return (name[len(fam):].lstrip("- ") or name) if fam and name.startswith(fam) else name
+
+
+def _model_rows(st, matches, only_engine=None, show_held=False):
+    """One row per model, family by family. `engine` is the recipe the row speaks
+    for: the recommended one (what `b70 launch <model>` picks) unless `only_engine`."""
+    running = _running_ids(st)
+    rows = []
+    for m in st.get("recipes", {}).get("models", []):
+        recs = m.get("recipes") or {}
+        engs = [e for e in recs if not only_engine or e == only_engine]
+        pool = [e for e in engs if not _held(recs[e])] or (engs if show_held else [])
+        if not pool:
+            continue
+        rec = m.get("recommended_engine")
+        eng = rec if rec in pool else pool[0]
+        live = any(r.startswith(f"{m['id']}-{e}-") for r in running for e in pool)
+        key, label = ("run", "running") if live else _engine_state(st, matches, m, eng)
+        rows.append({"model": m, "family": m.get("family") or m.get("name") or m["id"],
+                     "engines": [eng] + [e for e in pool if e != eng], "engine": eng,
+                     "key": key, "label": label, "why": recs[eng].get("why") or ""})
+    return rows
+
+
+def _family_groups(rows):
+    """[(family, rows)], families in catalog order, held models last in their family."""
+    groups = {}
+    for r in rows:
+        groups.setdefault(r["family"], []).append(r)
+    return [(f, sorted(rs, key=lambda r: r["key"] == "hold")) for f, rs in groups.items()]
+
+
+def _state_cell(row):
+    return STATE_PAINT[row["key"]](row["label"].ljust(STATE_WIDTH))
+
+
 def cmd_list(g, a):
     c = daemon_client(g)
     st = c.get("/api/state")
     recipes = st.get("recipes", {})
     matches = _detect_map(c)
-    running = {e.get("id") for e in st.get("running", [])
-               if e.get("status") in ("running", "starting")}
     only_eng = a.engine
     if g.json:
         models = recipes.get("models", [])
@@ -780,34 +861,29 @@ def cmd_list(g, a):
                       for m in models if only_eng in m.get("recipes", {})]
             if not models:
                 die(f"no recipes match engine '{only_eng}'")
+        status = {m["id"]: {e: dict(zip(("state", "label"), _engine_state(st, matches, m, e)))
+                            for e in m["recipes"]} for m in models}
         jprint({"catalog_ver": recipes.get("catalog_ver"),
                 "models": models,
-                "detected": matches, "running": sorted(running)})
+                "detected": matches, "running": sorted(_running_ids(st)),
+                "status": status})
         return 0
-    rows = []
-    for m in recipes.get("models", []):
-        for eng, rec in m.get("recipes", {}).items():
-            if only_eng and eng != only_eng:
-                continue
-            det = matches.get(m["id"], {}).get(eng, {})
-            detected = det.get("detected")
-            needs = det.get("needs") or []
-            held = bool((rec.get("operator_hold") or "").strip())
-            mark = yellow("⏸ held") if held else (green("● detected") if detected
-                      else yellow("⚙ setup") if needs else dim("○ —"))
-            best = yellow("★") if (eng == m.get("recommended_engine") and not held) else " "
-            rid_prefix = f"{m['id']}-{eng}-"
-            live = red("▶ live") if any(r.startswith(rid_prefix) for r in running) else ""
-            ctx = human_ctx(validated_ctx(rec))
-            kind = rec.get("kind", eng)
-            rows.append([f"{best} {m['id']}", m.get("name", ""), eng, kind,
-                         ctx, mark, live])
+    rows = _model_rows(st, matches, only_engine=only_eng, show_held=True)
     if not rows:
         die("no recipes match" + (f" engine '{only_eng}'" if only_eng else ""))
     print(bold(f"  B70 recipes  {dim('catalog ' + str(recipes.get('catalog_ver', '?')))}"))
-    print(table(rows, ["MODEL", "NAME", "ENGINE", "KIND", "CTX", "ARTIFACT", ""],
-                drop=(1, 3)))
-    print(f"\n  {dim('★ recommended   CTX validated context   ● on disk   ⚙ setup needed   ▶ running')}")
+    idw = max(len(r["model"]["id"]) for r in rows)
+    for family, group in _family_groups(rows):
+        print(f"\n  {bold(family)}")
+        for r in group:
+            m = r["model"]
+            engs = " · ".join(green(e) if matches.get(m["id"], {}).get(e, {}).get("detected") else e
+                              for e in r["engines"])
+            ctx = human_ctx(validated_ctx(m["recipes"][r["engine"]]))
+            print(f"    {m['id']:<{idw}}  {_state_cell(r)}  {ctx:>7}  {engs}".rstrip())
+            if r["why"]:
+                print(dim(wrap(r["why"], "      ")))
+    print(f"\n  {dim('ctx = validated context   engines: recommended first, green = on disk')}")
     print(f"  {dim('launch one:')} b70 launch <model> [-e engine]   {dim('detail:')} b70 show <model>")
     return 0
 
@@ -874,18 +950,25 @@ def cmd_show(g, a):
     return 0
 
 
-def _is_recommended_badge(model):
-    badge = (model.get("badge") or "").strip().upper()
-    return bool(badge and "HOLD" not in badge and "LEGACY" not in badge)
-
-
 def _launchable_engines(model):
-    return [eng for eng, rec in (model.get("recipes") or {}).items()
-            if not (rec.get("operator_hold") or "").strip()]
+    return [eng for eng, rec in (model.get("recipes") or {}).items() if not _held(rec)]
+
+
+def _ask(prompt):
+    """input() for the pickers: Ctrl+C or end of input exits 130; q, quit or exit exits 0."""
+    try:
+        raw = input(prompt).strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        raise SystemExit(130)
+    if raw.lower() in ("q", "quit", "exit"):
+        raise SystemExit(0)
+    return raw
 
 
 def _interactive_pick(state, matches, c=None, g=None):
-    """TTY-only two-step picker: model, then engine. Returns (model_id, engine)."""
+    """TTY-only picker, step 1 and 2: the model, then the engine when there is a choice.
+    Returns (model_id, engine)."""
     while True:
         if c is not None:
             try:
@@ -898,27 +981,32 @@ def _interactive_pick(state, matches, c=None, g=None):
         running = [e for e in state.get("running", []) if e.get("status") != "stopped"]
         foreign = (state.get("preflight") or {}).get("foreign") or []
         has_active = bool(running or foreign)
-        all_models = state.get("recipes", {}).get("models", [])
-        models = [m for m in all_models if _launchable_engines(m)]
-        if not models:
+        rows = _model_rows(state, matches)
+        if not rows:
             die("no launchable models in catalog")
-        extra_hint = ", 's' stop running" if has_active else ""
-        print(bold("  pick a model") + dim(f" (green = on disk, ★ = recommended{extra_hint}, 'q' quit):"))
-        for i, m in enumerate(models):
-            star = yellow(" ★") if _is_recommended_badge(m) else ""
-            engs = []
-            for eng in _launchable_engines(m):
-                det = matches.get(m["id"], {}).get(eng, {}).get("detected")
-                engs.append(green(eng) if det else dim(eng))
-            print(f"  {cyan('[' + str(i + 1) + ']')} {m.get('name', m['id'])}{star}"
-                  f"  {dim(m['id'])}  —  {' '.join(engs)}")
-        try:
-            raw = input(f"{bold('model')} [{dim('1')}]{bold(':')} ").strip()
-        except (EOFError, KeyboardInterrupt):
-            print()
-            raise SystemExit(130)
-        if raw.lower() in ("q", "quit", "exit"):
-            raise SystemExit(0)
+        groups = _family_groups(rows)
+        ordered = [r for _, rs in groups for r in rs]
+        names = {id(r): (r["model"].get("name", r["model"]["id"]) if len(rs) == 1 else _short_name(r["model"]))
+                 for _, rs in groups for r in rs}
+        namew = min(max(len(n) for n in names.values()), 26)
+        extra_hint = ", s stops what is running" if has_active else ""
+        print(bold("  Pick a model") + dim(f"  (number or name, q to quit{extra_hint})"))
+        n, after_family = 0, False
+        print()
+        for family, rs in groups:
+            nested = len(rs) > 1
+            if (nested or after_family) and n:
+                print()
+            if nested:
+                print(f"  {bold(family)}")
+            after_family = nested
+            for r in rs:
+                n += 1
+                print(f"  {cyan(f'{n:>2}')}  {'  ' * nested}{names[id(r)]:<{namew}}  {_state_cell(r)}".rstrip())
+                if r["why"]:
+                    print(dim(wrap(r["why"], "      " + "  " * nested)))
+        print()
+        raw = _ask(f"{bold('model')} [{dim('1')}]{bold(':')} ")
         if raw.lower() in ("s", "stop") and has_active and g is not None:
             cmd_stop(g, argparse.Namespace(rids=[], all=True))
             if c is not None:
@@ -931,52 +1019,36 @@ def _interactive_pick(state, matches, c=None, g=None):
             raise SystemExit(0)
         idx = 0
         if raw:
-            if raw.isdigit() and 1 <= int(raw) <= len(models):
+            if raw.isdigit() and 1 <= int(raw) <= len(ordered):
                 idx = int(raw) - 1
             else:
-                m, _ = pick_model({"models": models}, raw)
+                m, _ = pick_model({"models": [r["model"] for r in ordered]}, raw)
                 if not m:
                     die(f"no launchable model matches {raw!r}")
-                idx = models.index(m)
+                idx = next(i for i, r in enumerate(ordered) if r["model"] is m)
         break
-    model = models[idx]
-    engs = _launchable_engines(model)
-    rec_eng = pick_engine(model, None)
-    if rec_eng not in engs:
-        rec_eng = engs[0]
-    det_map = matches.get(model["id"], {})
-    print(f"\n{bold('  pick an engine for')} {cyan(model.get('name', model['id']))}{bold(':')}")
-    for i, e in enumerate(engs):
-        rec_cfg = model.get("recipes", {}).get(e, {})
-        marks = []
-        if rec_cfg.get("kind"):
-            marks.append(rec_cfg["kind"])
-        ctx_v = rec_cfg.get("ctx_safe") or rec_cfg.get("ctx")
-        if ctx_v:
-            marks.append(f"ctx {human_ctx(ctx_v)}")
-        if e == rec_eng:
-            marks.append(yellow("recommended"))
-        if det_map.get(e, {}).get("detected"):
-            marks.append(green("detected"))
-        print(f"  {cyan('[' + str(i + 1) + ']')} {e}"
-              + (f"  {dim('· ' + ' · '.join(marks))}" if marks else ""))
-    default = engs.index(rec_eng) if rec_eng in engs else 0
-    try:
-        raw = input(f"{bold('engine')} [{dim(str(default + 1))}]{bold(':')} ").strip()
-    except (EOFError, KeyboardInterrupt):
-        print()
-        raise SystemExit(130)
-    if raw.lower() in ("q", "quit", "exit"):
-        raise SystemExit(0)
-    eng = rec_eng
-    if raw:
-        if raw.isdigit() and 1 <= int(raw) <= len(engs):
-            eng = engs[int(raw) - 1]
-        elif raw in engs:
-            eng = raw
-        else:
-            die(f"no engine {raw!r} for {model['id']} (have: {', '.join(engs)})")
-    return model["id"], eng
+    row = ordered[idx]
+    model, rec_eng = row["model"], row["engine"]
+    if len(row["engines"]) == 1:
+        return model["id"], rec_eng
+    recipes = state.get("recipes", {})
+    print(f"\n{bold('  Pick an engine for')} {cyan(model.get('name', model['id']))}{bold(':')}")
+    for i, e in enumerate(row["engines"]):
+        key, label = _engine_state(state, matches, model, e)
+        star = dim("  recommended") if e == model.get("recommended_engine") else ""
+        print(f"  {cyan(f'{i + 1:>2}')}  {engine_name(recipes, e):<10}  "
+              f"{STATE_PAINT[key](label.ljust(STATE_WIDTH))}{star}".rstrip())
+        why = model["recipes"][e].get("why")
+        if why:
+            print(dim(wrap(why, "      ")))
+    raw = _ask(f"{bold('engine')} [{dim('1')}]{bold(':')} ")
+    if not raw:
+        return model["id"], rec_eng
+    if raw.isdigit() and 1 <= int(raw) <= len(row["engines"]):
+        return model["id"], row["engines"][int(raw) - 1]
+    if raw in row["engines"]:
+        return model["id"], raw
+    die(f"no engine {raw!r} for {model['id']} (have: {', '.join(row['engines'])})")
 
 
 def _free_engine_port(st, start=8000):
@@ -1016,7 +1088,7 @@ def _blockers_for_gpus(st, gpus):
 
 
 def _interactive_launch_opts(st, model, engine, recipe, a, c=None):
-    """Prompt for GPU(s), context size, and port when launching interactively."""
+    """The `o` answer: ask for GPU(s), context size and port (whatever the flags left unset)."""
     pf = st.get("preflight") or {}
     cards = _preflight_cards(pf)
 
@@ -1044,13 +1116,7 @@ def _interactive_launch_opts(st, model, engine, recipe, a, c=None):
                 both_status = yellow("busy") if both_busy else green("free")
                 rec_mark = (" " + yellow("★ default")) if def_gpus == [0, 1] else ""
                 print(f"  {cyan('[0,1]')} Both GPUs (0,1) · {both_status}{rec_mark}")
-        try:
-            raw_gpu = input(f"{bold('gpu')} [{dim(def_gpu_str)}]{bold(':')} ").strip()
-        except (EOFError, KeyboardInterrupt):
-            print()
-            raise SystemExit(130)
-        if raw_gpu.lower() in ("q", "quit", "exit"):
-            raise SystemExit(0)
+        raw_gpu = _ask(f"{bold('gpu')} [{dim(def_gpu_str)}]{bold(':')} ")
         chosen_gpus = parse_gpus(raw_gpu) if raw_gpu else def_gpus
 
         # Offer to stop blocking workloads if a chosen GPU is busy
@@ -1061,14 +1127,8 @@ def _interactive_launch_opts(st, model, engine, recipe, a, c=None):
             if blockers:
                 names = ", ".join(lbl for _, lbl in blockers)
                 g_label = ",".join(map(str, busy_chosen))
-                try:
-                    ans = input(
-                        f"  {WARN} {yellow(f'GPU {g_label} is in use by {names}. Stop it first?')} "
-                        f"[{dim('y/N')}]{bold(':')} "
-                    ).strip().lower()
-                except (EOFError, KeyboardInterrupt):
-                    print()
-                    raise SystemExit(130)
+                ans = _ask(f"  {WARN} {yellow(f'GPU {g_label} is in use by {names}. Stop it first?')} "
+                           f"[{dim('y/N')}]{bold(':')} ").lower()
                 if ans in ("y", "yes"):
                     for bid, blabel in blockers:
                         res = c.post("/api/stop", {"id": bid})
@@ -1089,15 +1149,7 @@ def _interactive_launch_opts(st, model, engine, recipe, a, c=None):
                           if 512 <= p <= max_ctx})
         preset_str = " / ".join(human_ctx(p) for p in presets)
         def_ctx_str = human_ctx(def_ctx)
-        try:
-            raw_ctx = input(
-                f"{bold('context')} {dim('(' + preset_str + ')')} [{dim(def_ctx_str)}]{bold(':')} "
-            ).strip()
-        except (EOFError, KeyboardInterrupt):
-            print()
-            raise SystemExit(130)
-        if raw_ctx.lower() in ("q", "quit", "exit"):
-            raise SystemExit(0)
+        raw_ctx = _ask(f"{bold('context')} {dim('(' + preset_str + ')')} [{dim(def_ctx_str)}]{bold(':')} ")
         if raw_ctx:
             try:
                 a.ctx = parse_ctx(raw_ctx)
@@ -1109,13 +1161,7 @@ def _interactive_launch_opts(st, model, engine, recipe, a, c=None):
     # 3. Port selection
     if a.port is None:
         def_port = _free_engine_port(st, 8000)
-        try:
-            raw_port = input(f"{bold('port')} [{dim(str(def_port))}]{bold(':')} ").strip()
-        except (EOFError, KeyboardInterrupt):
-            print()
-            raise SystemExit(130)
-        if raw_port.lower() in ("q", "quit", "exit"):
-            raise SystemExit(0)
+        raw_port = _ask(f"{bold('port')} [{dim(str(def_port))}]{bold(':')} ")
         if raw_port:
             if not raw_port.isdigit():
                 die(f"invalid port: {raw_port!r}", code=2)
@@ -1124,6 +1170,56 @@ def _interactive_launch_opts(st, model, engine, recipe, a, c=None):
             a.port = def_port
 
     return st
+
+
+def _interactive_confirm(g, c, st, matches, model, engine, recipe, a):
+    """Step 3. Stop early when the recipe cannot launch (setup, cards), offer the
+    download when the files are missing, then ask once with safe defaults.
+    Enter launches, `o` opens the GPU/context/port questions. Returns the state."""
+    recipes, pf = st.get("recipes", {}), st.get("preflight") or {}
+    name, mid = model.get("name", model["id"]), model["id"]
+    key, label = _engine_state(st, matches, model, engine)
+    det = matches.get(mid, {}).get(engine, {})
+    if key == "setup":
+        print(f"\n  {WARN} {bold(name)} needs setup before it can launch:")
+        for n in det.get("needs") or []:
+            print(f"    {yellow(n['setting'])} — {dim(n['hint'])}")
+        print(f"    {dim('details:')} b70 show {mid}")
+        raise SystemExit(1)
+    if key == "need":
+        have = len([x for x in _preflight_cards(pf) if x["b70"] and x["accessible"]])
+        print(f"\n  {WARN} {bold(name)} {label}; this machine has {have} usable. {dim('check:')} b70 doctor")
+        raise SystemExit(1)
+    if key == "download" and not a.dry_run:
+        print(f"\n  {bold(name)} {dim('·')} {engine_name(recipes, engine)} is not on disk yet.")
+        rc = cmd_download(g, argparse.Namespace(model=mid, engine=engine, cancel=False, dry_run=False,
+                                                yes=False, no_wait=False))
+        if rc or not _detect_map(c).get(mid, {}).get(engine, {}).get("detected"):
+            if not rc:
+                print(f"  {dim('Not launched. When the files are in place:')} b70 launch {mid} -e {engine}")
+            raise SystemExit(rc)
+        st = c.get("/api/state")
+
+    gpus = parse_gpus(a.gpus) or default_gpus(recipe, pf)
+    ctx = a.ctx or validated_ctx(recipe)
+    port = a.port or _free_engine_port(st, 8000)
+    print(f"\n  {bold('Launch ' + name)} · {engine_name(recipes, engine)}"
+          f" · {'GPUs' if len(gpus) > 1 else 'GPU'} {','.join(map(str, gpus))}"
+          f" · {human_ctx(ctx) + ' context' if ctx else 'default context'} · port {port}?")
+    cards = {x["index"]: x for x in _preflight_cards(pf)}
+    busy = [cards[i] for i in gpus if cards.get(i, {}).get("busy")]
+    if busy:
+        held_by = ", ".join(dict.fromkeys(x["busy_by"] or "another program" for x in busy))
+        print(f"  {WARN} {yellow('In use by ' + held_by + '.')} {dim('Press o to pick another GPU or stop it.')}")
+    while True:
+        raw = _ask(f"  {dim('[Enter = launch, o = options, q = quit]')} ").lower()
+        if raw in ("o", "options"):
+            return _interactive_launch_opts(st, model, engine, recipe, a, c=c)
+        if not raw:
+            a.gpus = a.gpus or ",".join(map(str, gpus))
+            a.port = a.port or port
+            return st
+        print(f"  {dim('Press Enter to launch, o for options, q to quit.')}")
 
 
 def _print_isolation(iso, prefix):
@@ -1242,7 +1338,7 @@ def cmd_launch(g, a):
         engine = pick_engine(model, a.engine)
         recipe = model["recipes"].get(engine, {})
         if interactive:
-            st = _interactive_launch_opts(st, model, engine, recipe, a, c=c)
+            st = _interactive_confirm(g, c, st, matches, model, engine, recipe, a)
         cfg["model_id"] = model["id"]
         cfg["engine"] = engine
         model_disp = model.get("name", model["id"])

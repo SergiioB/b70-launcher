@@ -23,7 +23,8 @@ Stdlib only, Python 3.9+, no GUI dependencies. Installed as
 - Exit codes: `0` ok · `1` operation error · `2` usage error · `3` daemon
   unreachable · `130` Ctrl+C. `--json` emits machine-readable output for
   every command; errors come back as `{"ok": false, "error", "code"}`.
-  `NO_COLOR` is honored; colors auto-disable off a TTY. On a narrow terminal
+  `NO_COLOR` is honored; colors auto-disable off a TTY. `b70 list --json` keeps
+  every key it had and adds `status`: `{model_id: {engine: {state, label}}}`. On a narrow terminal
   tables drop their least useful columns (names, kind, load time) instead of
   wrapping, and long notes wrap to the terminal width.
 
@@ -33,10 +34,10 @@ Stdlib only, Python 3.9+, no GUI dependencies. Installed as
 |---|---|
 | `b70 serve` | start the daemon (idempotent; `--fg` foreground, `--kill` replaces a running daemon, engines keep running) |
 | `b70 down` | stop the daemon (`--stop-engines` also stops engines) |
-| `b70 list` | every model × engine recipe: kind, validated context, detected artifact, live mark (`-e` filters) |
+| `b70 list` | models grouped by family: id, status (`ready`, `download`, `setup needed`, `needs 2 GPUs`, `running`, `on hold`), validated context, engines, and the plain reason to pick the recommended engine (`-e` filters to one engine) |
 | `b70 show <model>` | model detail: validated / default / max context, detected path, launch/download hints |
 | `b70 launch <model>` | launch a recipe and wait for the OpenAI endpoint |
-| `b70 launch` | interactive picker on a TTY (model → engine, detected/recommended marks) |
+| `b70 launch` | interactive picker on a TTY: model → engine (only when there is a choice) → one summary line, Enter launches (see [The picker](#the-picker)) |
 | `b70 launch <path>` | serve any artifact under a scan root (`__custom__` recipe) |
 | `b70 stop [rid]` | stop an engine (`--all` for everything; no arg = the only running one; nothing running = exit 0) |
 | `b70 status` | GPUs (draw/cap/temp/busy %/VRAM) + engines (status, load time, tok/s, tokens) |
@@ -61,7 +62,7 @@ Aliases: `ls`, `recipes` → `list`; `ps` → `status`; `ui` → `open ui`;
 
 ## Context: the validated value by default
 
-`b70 list` and `b70 show` print the recipe's validated context (`ctx_safe`,
+`b70 list`, `b70 show` and the picker print the recipe's validated context (`ctx_safe`,
 the value the UI preselects), falling back to the recipe `ctx` when no
 validated value exists. `b70 show` also lists the recipe default and the
 ceiling (`ctx_max`) when they differ. `b70 launch` without `--ctx` sends the
@@ -116,6 +117,42 @@ in_use/deletable/why_kept/suggested/hint/trash_ok/mount`; `daemons`; `summary`).
 The shape is documented in `docs/api.md` and covered by the test suite, so
 scripts can rely on it. Background delete jobs (`GET /api/storage/jobs`, what
 the UI polls) are documented there too; the CLI uses the synchronous delete.
+
+## The picker
+
+`b70 launch` with no model, on a terminal, opens a three-step picker. Scripts
+never see it: without a TTY the command still needs a model id.
+
+1. **Model.** Models are grouped by family, one entry each: name, a short
+   status, and the plain reason (`why`) for its recommended engine. Recipes on
+   hold are hidden. Type a number or a name; `q` quits (`s` stops what is
+   running).
+2. **Engine.** Asked only when the model has more than one usable engine. The
+   recommended one is first and preselected; each engine shows its status and
+   its own `why`.
+3. **Launch.** One summary line with safe defaults (the validated context
+   `ctx_safe`, the first free GPU, the first free port), then one question:
+
+```text
+  Launch Qwen3.8-27B · EXL3 · GPU 1 · 128K context · port 8000?
+  [Enter = launch, o = options, q = quit]
+```
+
+Enter launches. `o` asks for GPU, context and port, one question each. Flags
+you already gave (`-g`, `--ctx`, `-p`, `--dry-run`, …) are used in the summary
+and never asked again.
+
+If the model is not on disk, step 3 first runs the `b70 download` flow (source
+card, then "Download from this link?"). With `--dry-run` it skips the download.
+A model that needs setup, or more cards than the machine has, stops with the
+missing settings and `b70 show <model>`; nothing is launched.
+
+Status words, shared by the picker and `b70 list`: `ready` (files on disk),
+`download` (a recipe download exists), `setup needed` (a path setting is
+missing; see `b70 show`), `needs 2 GPUs` (the recipe needs more usable cards than the machine has),
+`running`, `on hold` (list only), `not on disk` (no download recipe). The status
+and the reason both describe the recommended engine, which is what
+`b70 launch <model>` starts without `-e`.
 
 ## `b70 launch` — every knob maps to the recipe API
 

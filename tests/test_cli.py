@@ -298,8 +298,7 @@ class TestCliE2E(unittest.TestCase):
             __import__("time").sleep(0.1)
         raise RuntimeError("no token file written")
 
-    def b70(self, *argv, extra_env=None):
-        """Run the CLI against the test daemon; return (rc, stdout, stderr)."""
+    def _cli_env(self, extra_env=None):
         env = support_env.child_env({
             "HOME": str(self.home),
             "XDG_STATE_HOME": str(self.state),
@@ -308,9 +307,35 @@ class TestCliE2E(unittest.TestCase):
         })
         if extra_env:
             env.update(extra_env)
+        return env
+
+    def b70(self, *argv, extra_env=None):
+        """Run the CLI against the test daemon; return (rc, stdout, stderr)."""
         r = subprocess.run([sys.executable, str(ROOT / "cli.py"), *argv],
-                           capture_output=True, text=True, timeout=60, env=env)
+                           capture_output=True, text=True, timeout=60,
+                           env=self._cli_env(extra_env))
         return r.returncode, r.stdout, r.stderr
+
+    def b70_tty(self, *argv, answers):
+        """Run the CLI with a terminal on stdin and type `answers` (one per line)."""
+        import pty
+        master, slave = pty.openpty()
+        try:
+            proc = subprocess.Popen([sys.executable, str(ROOT / "cli.py"), *argv],
+                                    stdin=slave, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, text=True,
+                                    env=self._cli_env())
+            os.close(slave)
+            os.write(master, "".join(a + "\n" for a in answers).encode())
+            try:
+                out, err = proc.communicate(timeout=60)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                out, err = proc.communicate()
+                self.fail(f"picker waited for more input than the test typed:\n{out}")
+        finally:
+            os.close(master)
+        return proc.returncode, out, err
 
     def test_help(self):
         rc, out, _ = self.b70("--help")
@@ -571,7 +596,7 @@ class TestCliE2E(unittest.TestCase):
     def test_list_marks_setup_needed(self):
         rc, out, _ = self.b70("list", "-e", "xestrata")
         self.assertEqual(rc, 0)
-        self.assertIn("⚙ setup", out)
+        self.assertIn("setup needed", out)
 
     def test_show_lists_missing_settings(self):
         rc, out, _ = self.b70("show", "qwen38-flashnext-iq3s", "-e", "xestrata")
@@ -579,21 +604,83 @@ class TestCliE2E(unittest.TestCase):
         self.assertIn("setup needed", out)
         self.assertIn("xestrata_root", out)
 
-    def test_interactive_picker_hides_held_models_and_stars_only_recommended(self):
-        import io
-        _, out, _ = self.b70("--json", "list")
-        models = json.loads(out)["models"]
-        state = {"recipes": {"models": models}, "running": [], "preflight": {"foreign": []}}
-        buf = io.StringIO()
-        with mock.patch("builtins.input", side_effect=["1", "1"]), \
-             mock.patch("sys.stdout", buf):
-            mid, eng = cli._interactive_pick(state, {})
-        rendered = buf.getvalue()
-        self.assertNotIn("qwen38-27b-fp8-tp2", rendered)
-        self.assertEqual(mid, "qwen36-35b")
-        # Legacy badge does not get a recommendation star
-        flash_line = next(ln for ln in rendered.splitlines() if "qwen38-flashnext" in ln)
-        self.assertNotIn("★", flash_line)
+    def test_list_groups_by_family_with_status_and_why(self):
+        rc, out, _ = self.b70("list", extra_env={"COLUMNS": "80"})
+        self.assertEqual(rc, 0)
+        self.assertNotIn("\x1b", out)
+        self.assertLessEqual(max(len(ln) for ln in out.splitlines()), 80)
+        lines = out.splitlines()
+        # one header per family, models under it, the recommended engine's why below
+        fam = lines.index("  Qwen3.8-27B")
+        block = "\n".join(lines[fam:fam + 8])
+        self.assertIn("qwen38-27b-sc5", block)
+        self.assertIn("exl3 · llamacpp · openvino", block)  # recommended engine first
+        self.assertIn("The reviewed first pick: fast, long context, one card", block)
+        self.assertEqual(sum(ln == "  Qwen3.8-27B" for ln in lines), 1)
+        self.assertRegex(out, r"qwen38-27b-fp8-tp2\s+on hold")
+        self.assertRegex(out, r"qwen38-flashnext\s+setup needed")
+
+    def test_list_engine_filter_keeps_only_that_engine(self):
+        rc, out, _ = self.b70("list", "-e", "exl3")
+        self.assertEqual(rc, 0)
+        self.assertIn("qwen38-27b-sc5", out)
+        self.assertNotIn("qwen36-35b", out)
+
+    def test_list_json_keeps_its_shape_and_adds_status(self):
+        rc, out, _ = self.b70("--json", "list")
+        body = json.loads(out)
+        for key in ("catalog_ver", "models", "detected", "running"):
+            self.assertIn(key, body)
+        model = next(m for m in body["models"] if m["id"] == "qwen38-27b")
+        self.assertEqual(model["family"], "Qwen3.8-27B")
+        self.assertTrue(model["recipes"]["exl3"]["why"])
+        states = {s["state"] for per in body["status"].values() for s in per.values()}
+        self.assertLessEqual(states, {"ready", "download", "setup", "need", "none", "hold"})
+        self.assertEqual(body["status"]["qwen38-27b-fp8-tp2"]["vllm"]["state"], "hold")
+
+    def test_launch_without_a_model_off_a_terminal_still_errors(self):
+        rc, _, err = self.b70("launch")
+        self.assertEqual(rc, 1)
+        self.assertIn("needs a model id", err)
+
+    def test_launch_flags_still_set_ctx_and_port(self):
+        port = free_port()
+        rc, out, err = self.b70("--json", "launch", "qwen38-27b", "-e", "llamacpp", "-g", "0",
+                                "--ctx", "64K", "-p", str(port), "--dry-run")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out)["ctx"], 65536)
+        self.assertIn(f"127.0.0.1:{port}", out)
+
+    def test_picker_shows_one_summary_and_launches_on_enter(self):
+        rc, out, err = self.b70_tty("launch", "-g", "0", "--dry-run", answers=["qwen36-35b", "llamacpp", ""])
+        self.assertEqual(rc, 0, err)
+        self.assertRegex(out, r"Launch Qwen3\.6-35B-A3B · llama\.cpp · GPU 0 · 64K context · port \d+\?")
+        self.assertIn("Enter = launch, o = options, q = quit", out)
+        self.assertIn("launch plan (dry run", out)
+        self.assertNotIn("context (", out)  # no context/port questions on the Enter path
+
+    def test_picker_q_at_the_summary_launches_nothing(self):
+        rc, out, _ = self.b70_tty("launch", "-g", "0", "--dry-run", answers=["qwen36-35b", "llamacpp", "q"])
+        self.assertEqual(rc, 0)
+        self.assertIn("Launch Qwen3.6-35B-A3B", out)
+        self.assertNotIn("launch plan", out)
+
+    def test_picker_o_opens_the_context_and_port_questions(self):
+        port = free_port()
+        rc, out, err = self.b70_tty("launch", "-g", "0", "--dry-run",
+                                    answers=["qwen36-35b", "llamacpp", "o", "32K", str(port)])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("context (", out)
+        self.assertIn(f"127.0.0.1:{port}", out)
+        self.assertRegex(out, r"ctx\s+32,768")
+
+    def test_picker_lists_models_by_family_and_hides_held_ones(self):
+        rc, out, _ = self.b70_tty("launch", answers=["q"])
+        self.assertEqual(rc, 0)
+        self.assertIn("Qwen3.8-27B\n", out)
+        self.assertIn("The reviewed first pick: fast, long context, one card", out)
+        self.assertNotIn("qwen38-27b-fp8-tp2", out)
+        self.assertNotIn("★", out)
 
     def test_status_prints_external_gpu_workload(self):
         import io
@@ -657,6 +744,192 @@ class TestCliE2E(unittest.TestCase):
         self.assertEqual(a.port, 8015)
         self.assertIn("busy (forge-g5-roworder", buf.getvalue())
         self.assertIn("GPU 1", buf.getvalue())
+
+
+
+# ── the picker, on a small catalog we control ─────────────────────────────
+
+
+def _catalog():
+    def rec(**kw):
+        return dict({"kind": "gguf", "ctx": 32768, "ctx_safe": 16384,
+                     "download": {"repo": "o/r"}, "why": "plain reason"}, **kw)
+    models = [
+        {"id": "alpha", "name": "Alpha-7B", "family": "Alpha-7B", "recommended_engine": "exl3",
+         "recipes": {"llamacpp": rec(why="slower but simple"),
+                     "exl3": rec(kind="exl3", ctx_safe=131072, why="the fast one")}},
+        {"id": "alpha-big", "name": "Alpha-7B Big", "family": "Alpha-7B",
+         "recipes": {"llamacpp": rec(gpus=[0, 1], why="two cards")}},
+        {"id": "beta", "name": "Beta", "family": "Beta",
+         "recipes": {"llamacpp": rec(why="needs a checkout")}},
+        {"id": "held", "name": "Held", "family": "Held",
+         "recipes": {"llamacpp": rec(operator_hold="paused")}},
+    ]
+    matches = {"alpha": {"llamacpp": {"detected": True}, "exl3": {"detected": False}},
+               "alpha-big": {"llamacpp": {"detected": True}},
+               "beta": {"llamacpp": {"detected": False,
+                                     "needs": [{"setting": "beta_root", "hint": "the checkout"}]}}}
+    state = {"recipes": {"models": models, "engines": []}, "running": [],
+             "preflight": {"devices": [{"index": 0, "label": "Arc Pro B70", "b70": True,
+                                        "accessible": True, "busy": False}], "foreign": []}}
+    return state, matches, {m["id"]: m for m in models}
+
+
+def _run(func, answers, *args, **kw):
+    """Call func with typed answers; return (result or SystemExit code, stdout)."""
+    import io
+    buf = io.StringIO()
+    with mock.patch("builtins.input", side_effect=list(answers)), mock.patch("sys.stdout", buf):
+        try:
+            result = func(*args, **kw)
+        except SystemExit as exc:
+            result = exc.code
+    return result, buf.getvalue()
+
+
+class TestModelPicker(unittest.TestCase):
+    def setUp(self):
+        self.state, self.matches, self.models = _catalog()
+
+    def test_status_says_what_blocks_each_model(self):
+        rows = {r["model"]["id"]: (r["key"], r["label"], r["engine"], r["why"])
+                for r in cli._model_rows(self.state, self.matches)}
+        self.assertEqual(rows["alpha"], ("download", "download", "exl3", "the fast one"))
+        self.assertEqual(rows["alpha-big"][:2], ("need", "needs 2 GPUs"))
+        self.assertEqual(rows["beta"][:2], ("setup", "setup needed"))
+        self.assertNotIn("held", rows)  # on hold: hidden from the picker
+        self.assertEqual(cli._model_rows(self.state, self.matches, show_held=True)[-1]["key"], "hold")
+
+    def test_a_ready_model_reads_ready(self):
+        self.matches["alpha"]["exl3"]["detected"] = True
+        row = next(r for r in cli._model_rows(self.state, self.matches) if r["model"]["id"] == "alpha")
+        self.assertEqual((row["key"], row["label"]), ("ready", "ready"))
+
+    def test_a_running_model_reads_running(self):
+        self.state["running"] = [{"id": "alpha-exl3-8000", "status": "running"}]
+        row = next(r for r in cli._model_rows(self.state, self.matches) if r["model"]["id"] == "alpha")
+        self.assertEqual(row["label"], "running")
+
+    def test_models_are_grouped_by_family_one_header_each(self):
+        (mid, eng), out = _run(cli._interactive_pick, ["1", ""], self.state, self.matches)
+        self.assertEqual((mid, eng), ("alpha", "exl3"))  # Enter keeps the recommended engine
+        self.assertEqual(out.count("Alpha-7B\n"), 1)
+        self.assertIn("Big", out)  # the variant drops the family prefix
+        self.assertIn("two cards", out)
+        self.assertIn("the fast one", out)
+        self.assertNotIn("Held", out)
+
+    def test_engine_step_lists_each_engine_with_its_why(self):
+        (mid, eng), out = _run(cli._interactive_pick, ["alpha", "2"], self.state, self.matches)
+        self.assertEqual((mid, eng), ("alpha", "llamacpp"))
+        engine_screen = out[out.index("Pick an engine"):]
+        self.assertLess(engine_screen.index("the fast one"), engine_screen.index("slower but simple"))
+        self.assertIn("recommended", engine_screen)
+
+    def test_one_engine_means_no_engine_question(self):
+        (mid, eng), _ = _run(cli._interactive_pick, ["beta"], self.state, self.matches)
+        self.assertEqual((mid, eng), ("beta", "llamacpp"))
+
+    def test_q_quits_and_an_unknown_name_is_refused(self):
+        code, _ = _run(cli._interactive_pick, ["q"], self.state, self.matches)
+        self.assertEqual(code, 0)
+        code, _ = _run(cli._interactive_pick, ["nope"], self.state, self.matches)
+        self.assertEqual(code, 1)
+
+
+class TestLaunchSummary(unittest.TestCase):
+    def setUp(self):
+        import argparse
+        self.state, self.matches, self.models = _catalog()
+        self.model = self.models["alpha"]
+        self.recipe = self.model["recipes"]["llamacpp"]
+        self.a = argparse.Namespace(gpus=None, ctx=None, port=None, dry_run=False)
+        patcher = mock.patch.object(cli, "_free_engine_port", return_value=8000)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def confirm(self, answers, engine="llamacpp", model=None, c=None):
+        model = model or self.model
+        return _run(lambda: cli._interactive_confirm(
+            None, c, self.state, self.matches, model, engine, model["recipes"][engine], self.a), answers)
+
+    def test_enter_launches_with_safe_defaults_after_one_summary(self):
+        res, out = self.confirm([""])
+        self.assertIs(res, self.state)
+        self.assertIn("Launch Alpha-7B · llama.cpp · GPU 0 · 16K context · port 8000?", out)
+        self.assertEqual((self.a.gpus, self.a.port, self.a.ctx), ("0", 8000, None))
+        self.assertEqual(out.count("Launch Alpha-7B"), 1)
+
+    def test_flags_given_on_the_command_line_win(self):
+        self.a.gpus, self.a.ctx, self.a.port = "0", 65536, 9100
+        _, out = self.confirm([""])
+        self.assertIn("GPU 0 · 64K context · port 9100?", out)
+        self.assertEqual((self.a.gpus, self.a.ctx, self.a.port), ("0", 65536, 9100))
+
+    def test_dual_card_recipe_says_gpus(self):
+        self.state["preflight"]["devices"].append(
+            {"index": 1, "label": "Arc Pro B70", "b70": True, "accessible": True, "busy": False})
+        _, out = self.confirm([""], model=self.models["alpha-big"])
+        self.assertIn("GPUs 0,1", out)
+
+    def test_q_launches_nothing(self):
+        code, out = self.confirm(["q"])
+        self.assertEqual(code, 0)
+        self.assertIsNone(self.a.gpus)
+
+    def test_o_asks_gpu_context_and_port(self):
+        res, out = self.confirm(["o", "", "64K", "8015"])
+        self.assertIs(res, self.state)
+        self.assertEqual((self.a.gpus, self.a.ctx, self.a.port), ("0", 65536, 8015))
+
+    def test_an_unknown_answer_asks_again(self):
+        res, out = self.confirm(["what", ""])
+        self.assertIs(res, self.state)
+        self.assertIn("Press Enter to launch", out)
+
+    def test_busy_card_is_named_before_the_question(self):
+        self.state["preflight"]["devices"][0].update(busy=True, busy_by="forge-job")
+        _, out = self.confirm([""])
+        self.assertIn("In use by forge-job", out)
+
+    def test_setup_needed_stops_with_the_missing_settings(self):
+        code, out = self.confirm([], model=self.models["beta"])
+        self.assertEqual(code, 1)
+        self.assertIn("beta_root", out)
+
+    def test_not_enough_cards_stops(self):
+        code, out = self.confirm([], model=self.models["alpha-big"])
+        self.assertEqual(code, 1)
+        self.assertIn("needs 2 GPUs", out)
+
+    def test_missing_files_offer_the_download_then_continue(self):
+        class Client:
+            def get(self, path, timeout=None):
+                return outer.state
+        outer = self
+        with mock.patch.object(cli, "cmd_download", return_value=0) as dl, \
+             mock.patch.object(cli, "_detect_map",
+                               return_value={"alpha": {"exl3": {"detected": True}}}):
+            res, out = self.confirm([""], engine="exl3", c=Client())
+        self.assertIs(res, self.state)
+        ns = dl.call_args[0][1]
+        self.assertEqual((ns.model, ns.engine, ns.yes, ns.dry_run), ("alpha", "exl3", False, False))
+        self.assertIn("is not on disk yet", out)
+        self.assertIn("Launch Alpha-7B · EXL3 · GPU 0 · 128K context", out)
+
+    def test_a_declined_download_launches_nothing(self):
+        with mock.patch.object(cli, "cmd_download", return_value=0), \
+             mock.patch.object(cli, "_detect_map", return_value={}):
+            code, out = self.confirm([], engine="exl3", c=object())
+        self.assertEqual(code, 0)
+        self.assertNotIn("Launch Alpha-7B", out)
+
+    def test_a_dry_run_never_offers_a_download(self):
+        self.a.dry_run = True
+        with mock.patch.object(cli, "cmd_download") as dl:
+            res, _ = self.confirm([""], engine="exl3")
+        dl.assert_not_called()
+        self.assertIs(res, self.state)
 
 
 
