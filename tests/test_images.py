@@ -301,6 +301,9 @@ if cmd == "save":
         fail(env("FAKE_SAVE_ERR", "Error response from daemon: layer does not exist"), int(env("FAKE_SAVE_RC")))
     if resolve(ref) is None:
         fail("Error response from daemon: No such image: " + ref)
+    if env("FAKE_SAVE_WARN"):
+        sys.stderr.write(env("FAKE_SAVE_WARN") + "\n")
+        sys.stderr.flush()
     chunks = int(env("FAKE_SAVE_CHUNKS", "0"))
     pause = float(env("FAKE_SAVE_SLEEP", "0"))
     if chunks:
@@ -1000,6 +1003,19 @@ class TestLocalCopy(ImageCase):
         entry = _wait(lambda: self._entry(rid).get("error_code") and self._entry(rid))
         self.assertIsNotNone(entry, f"the copy never ended: {self._entry(rid).get('pull')}")
         self.assertEqual(entry["error_code"], "disk_full")
+
+    def test_a_save_that_warned_and_was_stopped_by_the_launcher_still_reports_the_disk(self):
+        """Re-check of #42: the launcher kills `save` once `load` is gone; that
+        exit code is the launcher's, not save's. A warning save printed first
+        (Docker prints them for a bad config file) made it read as "Docker would
+        not export it", with "download it instead" as advice for a full disk."""
+        rid, docker = self._launch(dict(self.COPY, FAKE_LOAD_RC="1", FAKE_SAVE_BYTES=str(8 << 20),
+                                        FAKE_SAVE_WARN="WARNING: Error loading config file: "
+                                                       "/home/u/.docker/config.json: permission denied"),
+                                   sock=self.SOCK, pull=True)
+        entry = _wait(lambda: self._entry(rid).get("error_code") and self._entry(rid))
+        self.assertIsNotNone(entry, "the copy never ended")
+        self.assertEqual(entry["error_code"], "disk_full", entry.get("error"))
 
     def test_a_cancelled_copy_does_not_say_the_image_was_copied(self):
         rid, docker = self._launch(dict(self.COPY, FAKE_SAVE_CHUNKS="60",

@@ -669,7 +669,10 @@ def _copy_image(entry, image, src_sock, free_gb=None):
                 # nothing reads save's stream any more: with more than a pipe's
                 # worth left it would block on the write forever. load's own
                 # words say why it stopped; save has nothing left to add
-                os.killpg(save.pid, signal.SIGKILL)
+                try:
+                    os.killpg(save.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass  # a stop reaped it already
             src_rc = save.wait()
             rc = load.wait()
             for reader in readers:
@@ -702,7 +705,7 @@ def _copy_image(entry, image, src_sock, free_gb=None):
     # only ever saw the short stream that followed, so its "unexpected EOF" is not
     # a network problem and must not be reported as one
     save_text = "\n".join(save_err)
-    if src_rc and save_text.strip() and not BROKEN_PIPE_RE.search(save_text):
+    if src_rc and not broken and save_text.strip() and not BROKEN_PIPE_RE.search(save_text):
         raise launch_errors.image_copy_failed(
             image, sock=sock, detail=_last_line(save_err),
             model_id=entry.get("model_id") or "", engine=entry.get("engine") or "")
