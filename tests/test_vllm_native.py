@@ -492,5 +492,67 @@ class TestVllmNativeAndInklingRecipe(support_env.LauncherStateCase):
         self.assertEqual(after.get("fixed_flags"), before.get("fixed_flags"))
 
 
+
+class TestCaveling2MiniRecipe(support_env.LauncherStateCase):
+    def _caveling_fixture(self, td):
+        venv = Path(td) / "venv"
+        (venv / "bin").mkdir(parents=True)
+        (venv / "bin" / "vllm").write_text("#!/bin/sh\n")
+        model_dir = Path(td) / "caveling-2-mini"
+        model_dir.mkdir()
+        (model_dir / "config.json").write_text('{"max_position_embeddings": 1048576}')
+        catalog.SETTINGS["vllm_venv"] = str(venv)
+        catalog._apply_recipe_overrides({"caveling-2-mini": {"vllm": {"model_path": str(model_dir)}}})
+        return model_dir
+
+    def test_caveling2_mini_present_in_catalog_and_approved_download(self):
+        from b70launcher import downloads
+        model = catalog.find_model("caveling-2-mini")
+        self.assertIsNotNone(model)
+        self.assertEqual(model["recommended_engine"], "vllm")
+        recipe = model["recipes"]["vllm"]
+        self.assertEqual(recipe["kind"], "vllm-native")
+        self.assertEqual(recipe["served_model_name"], "caveling-2-mini")
+        self.assertIs(recipe["prefix_caching"], False)
+        self.assertEqual(recipe["speculative"], {"method": "dspark", "num_speculative_tokens": 7})
+        self.assertEqual(recipe["download"]["repo"], "caveman-so/caveling-2-mini")
+        self.assertEqual(recipe["download"]["revision"], "682ec7d2bd688d0e0195ef1f851f141940588a37")
+        self.assertIn("caveman-so/caveling-2-mini", downloads.HF_APPROVED_REPOS)
+
+    def test_caveling2_mini_arms_inkling_accelerators_and_ring_cache(self):
+        with tempfile.TemporaryDirectory() as td:
+            self._caveling_fixture(td)
+            _inkling_plugin(td, hybrid=True, esimd=True)
+            _inkling_ring_patch(td, worker=True, hook=True)
+            b = builders.build({"model_id": "caveling-2-mini", "engine": "vllm", "gpus": [1]})
+            self.assertNotIn("error", b)
+            self.assertEqual(b["served_name"], "caveling-2-mini")
+            self.assertEqual(b["env"]["INK2_HYBRID_PREFIX_SDPA"], "1")
+            self.assertEqual(b["env"]["INK2_ESIMD_DECODE_ATTN"], "1")
+            self.assertEqual(b["env"]["INK2_ESIMD_SWA_SPLITS"], "16")
+            self.assertEqual(b["env"]["INK2_ESIMD_FULL_SPLITS"], "128")
+            self.assertNotIn("INK2_RING_PREFIX_CACHE", b["env"])
+            cmd = b["tokens"][2]
+            self.assertIn("--served-model-name caveling-2-mini", cmd)
+            self.assertIn("--reasoning-parser inkling", cmd)
+            self.assertIn("--tool-call-parser inkling", cmd)
+            self.assertIn("dspark", cmd)
+
+            # --cache on arms INK2_RING_PREFIX_CACHE=1 on patched single-slot venv
+            b_cache = builders.build({"model_id": "caveling-2-mini", "engine": "vllm",
+                                      "gpus": [1], "cache": "on"})
+            self.assertNotIn("error", b_cache)
+            self.assertEqual(b_cache["env"]["INK2_RING_PREFIX_CACHE"], "1")
+
+            # Vision + FP8 KV renders without --language-model-only
+            b_vis = builders.build({"model_id": "caveling-2-mini", "engine": "vllm",
+                                    "gpus": [1], "kv": "fp8", "vision": True})
+            self.assertNotIn("error", b_vis)
+            vcmd = b_vis["tokens"][2]
+            self.assertIn("--kv-cache-dtype fp8", vcmd)
+            self.assertIn("--limit-mm-per-prompt", vcmd)
+            self.assertNotIn("--language-model-only", vcmd)
+            self.assertEqual(b_vis["ctx"], 163840)
+
 if __name__ == "__main__":
     unittest.main()

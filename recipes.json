@@ -1,5 +1,5 @@
 {
-  "catalog_ver": "2026-11-23",
+  "catalog_ver": "2026-12-01",
   "first_run": {
     "model": "qwen38-27b",
     "engine": "exl3",
@@ -1641,6 +1641,96 @@
           },
           "recipe_ver": "2026-11-24",
           "recipe_note": "Requires local vllm_venv (vLLM XPU + vllm-inkling2-xpu + PR #69186; optional INK2_CUTLASS_MOE=1). Patched-venv accelerators auto-arm on detection: INK2_HYBRID_PREFIX_SDPA=1 when plugin sources read it, INK2_ESIMD_DECODE_ATTN=1 (+SWA_SPLITS=16, FULL_SPLITS=128) when _inkling_esimd_attn_xe2*.so is installed; stock venvs keep stock Triton — force or disable any flag via env. --cache on also auto-arms INK2_RING_PREFIX_CACHE=1 (exact-tail single-slot ring prefix cache, cookbook v1.22.0: 50×–236× warm TTFT) when the venv carries ring_prefix_worker.py plus the kv_cache_manager hook and slots=1; otherwise prefix caching stays on the unverified stock path with a warning. See cookbook docs/inkling2-mini/INKLING2-MINI-VLLM-XPU.md.",
+          "recipe_recommended": true
+        }
+      }
+    },
+    {
+      "id": "caveling-2-mini",
+      "name": "Caveling 2 Mini",
+      "arch": "Looped MoE 26.4B (3.4B/5.4B active)",
+      "brand": "caveman-so",
+      "blurb": "Concise-reasoning fine-tune of Inkling 2 Mini (168 BF16 attention tensors updated; native NVFP4/MXFP8 experts & DSpark k=7 drafter preserved) on ONE 32 GB B70: 92.7→71.2 tok/s decode @ 0–64K (effort=0.9, 10/12 non-empty), 97.8–102.1 tok/s @ effort=0.2, 8/8 quality+Vision PASS.",
+      "badge": "CONCISE INKLING 2 · NATIVE NVFP4/MXFP8",
+      "tags": [
+        {
+          "t": "1× B70",
+          "c": "green"
+        },
+        {
+          "t": "256K max",
+          "c": "cyan"
+        },
+        {
+          "t": "DSpark k=7",
+          "c": "violet"
+        }
+      ],
+      "subtitle": "26.4B Looped MoE • Concise-Reasoning Inkling 2 • 1× B70",
+      "chips": [
+        "LLM",
+        "MoE",
+        "Concise Reasoning",
+        "Native NVFP4/MXFP8",
+        "~18 GB"
+      ],
+      "recommended_engine": "vllm",
+      "recommendation": "Verified 1× B70 drop-in replacement for Inkling 2 Mini (2026-12-01, rev 682ec7d2): vLLM XPU + vllm-inkling2-xpu + PR #69186 + CUTLASS Xe2 + ESIMD + Hybrid SDPA + DSpark k=7 (92.7/86.0/67.2/71.2 tok/s decode @ 0/8/32/64K effort=0.9 with 10/12 non-empty answers; 97.8/102.1 tok/s @ effort=0.2; 8/8 arithmetic/code/tool-call/32K+64K needle/Vision OCR PASS).",
+      "recipes": {
+        "vllm": {
+          "kind": "vllm-native",
+          "model_path": "",
+          "served_model_name": "caveling-2-mini",
+          "dtype": "bfloat16",
+          "kv": "auto",
+          "kv_options": [
+            "auto",
+            "fp8"
+          ],
+          "vision_supported": true,
+          "vision": false,
+          "ctx": 106496,
+          "ctx_safe": 90112,
+          "ctx_max": 524288,
+          "ctx_note": "Same Inkling 2 Mini SWA/KV geometry: 106K DSpark @ mbt=2048 BF16 KV (163K @ mbt=1024); fp8 KV ~2× (up to 256K DSpark / 512K no-spec @ mbt=1024). vision:true serves images (default ctx 81,920 BF16 / 163,840 fp8). Use --no-mtp for max no-spec context on 1× B70.",
+          "batched_tokens": 2048,
+          "max_num_seqs": 1,
+          "gmu": 0.93,
+          "swa_mbt_profiles": true,
+          "power": 230,
+          "prefix_caching": false,
+          "prefix_caching_note": "Off by default: the stock vLLM XPU prefix-cache path is unverified on this stack. --cache on auto-arms INK2_RING_PREFIX_CACHE=1 — the verified exact-tail single-slot ring cache (cookbook v1.22.0) — when the patched venv is detected at 1 slot; unpatched or multi-slot stays off with a warning.",
+          "speculative": {
+            "method": "dspark",
+            "num_speculative_tokens": 7
+          },
+          "fixed_flags": [
+            "--language-model-only",
+            "--block-size",
+            "64",
+            "-cc.mode=none",
+            "-cc.cudagraph_mode=FULL_DECODE_ONLY",
+            "--reasoning-parser",
+            "inkling",
+            "--enable-auto-tool-choice",
+            "--tool-call-parser",
+            "inkling"
+          ],
+          "perf": "1× B70 (230 W, FP8 KV + CUTLASS Xe2 + ESIMD + Hybrid SDPA + DSpark k=7, mbt=1024, u=0.80 display-card, n=3 cold cache, 2026-12-01): effort=0.9 (temp=1.0, top_p=1.0, 2048 out) — 92.74 / 86.04 / 67.24 / 71.21 tok/s decode (acc 3.04 / 2.88 / 2.36 / 2.60; 2.42–3.41 J/tok; 10/12 non-empty) & 2,911 / 2,771 / 2,539 tok/s cold prefill @ 8K/32K/64K (TTFT 0.22 / 3.19 / 14.10 / 25.85 s; TTFA 22.3–54.5 s); effort=0.2 finished answers — 97.81 tok/s @ 0K (TTFA 16.45 s, acc 3.17, 3/3 stop) & 102.08 tok/s @ 8K (TTFA 23.17 s, acc 3.43, 2,968 tok/s cold in). 8/8 deterministic quality PASS (arith, JSON, Python code, Inkling tool call @ 192.3 tok/s, 32K & 64K needles @ 144 tok/s, Vision OCR+count @ 0.45 s TTFT / 144.2 tok/s).",
+          "download": {
+            "kind": "snapshot",
+            "repo": "caveman-so/caveling-2-mini",
+            "revision": "682ec7d2bd688d0e0195ef1f851f141940588a37",
+            "search": "caveling-2-mini",
+            "match": [
+              "caveling-2-mini",
+              "caveling2-mini"
+            ],
+            "dest": "caveling-2-mini",
+            "quant": "Native NVFP4 (L0-19) / MXFP8 (L20-23) + fine-tuned BF16 attention (~18.4 GB)"
+          },
+          "recipe_ver": "2026-12-01",
+          "recipe_note": "Requires local vllm_venv (vLLM XPU + vllm-inkling2-xpu + PR #69186; optional INK2_CUTLASS_MOE=1). Byte-identical architecture, tokenizer, chat template, and DSpark mtp.safetensors to thinkingmachines/Inkling-2-Mini (only 168 BF16 attention tensors differ). Patched-venv accelerators auto-arm on detection: INK2_HYBRID_PREFIX_SDPA=1, INK2_ESIMD_DECODE_ATTN=1 (+SWA_SPLITS=16, FULL_SPLITS=128), and INK2_RING_PREFIX_CACHE=1 on --cache on at 1 slot. See cookbook docs/inkling2-mini/INKLING2-MINI-VLLM-XPU.md.",
           "recipe_recommended": true
         }
       }
