@@ -579,12 +579,13 @@ _DOCKER_CG_RE = re.compile(r"(?:docker[-/]|containers/)([0-9a-f]{64})")
 DOCKER_PROBE_S = 3  # one bound for every per-socket docker query on the state path
 
 
-def docker_on_sockets(args, sockets, timeout=DOCKER_PROBE_S):
+def docker_on_sockets(args, sockets, timeout=None):
     """Run `docker [-H unix://sock] <args>` on every socket at once and return
     {sock: stdout} for the ones that answered in time. A hung daemon costs one
     ``timeout`` in total, however many sockets there are (they are asked in
     parallel); a socket that did not answer is simply absent (unknown)."""
     out, lock = {}, threading.Lock()
+    timeout = DOCKER_PROBE_S if timeout is None else timeout
 
     def ask(sock):
         cmd = ["docker"] + (["-H", f"unix://{sock}"] if sock else [])
@@ -614,9 +615,9 @@ def _resolve_foreign_containers(clients):
     if not cids or not shutil.which("docker"):
         return {}
     # a container lives on exactly one daemon: ask every socket at once
-    answers = docker_on_sockets(["inspect", "--format", "{{.Id}}\t{{.Name}}\t{{.Config.Image}}", *cids],
-                                recipe_sockets())
-    for sock in recipe_sockets():  # recipe order decides a (theoretical) tie
+    sockets = sorted(recipe_sockets())  # "" first: the main daemon wins a (theoretical) tie
+    answers = docker_on_sockets(["inspect", "--format", "{{.Id}}\t{{.Name}}\t{{.Config.Image}}", *cids], sockets)
+    for sock in sockets:
         for line in (answers[sock].stdout if sock in answers else "").splitlines():
             parts = line.split("\t")
             if len(parts) >= 2 and len(parts[0]) == 64 and cids.get(parts[0]) is None:

@@ -366,6 +366,32 @@ class TestDockerThatDoesNotAnswer(_StopCase):
             for rid in (main["id"], exl3["id"]):  # no answer is unknown, never "exited"
                 self.assertIn(by_id[rid]["status"], runtime.LIVE_STATES)
 
+    def test_an_answer_after_the_bound_does_not_reach_the_snapshot(self):
+        # review of #41: the copy taken after the bound rebound the very name the
+        # asker writes to, so an answer arriving after the bound still reached
+        # the live loop (two verdicts from one socket in one snapshot)
+        with _Docker() as docker, mock.patch.object(runtime, "STALE_CHECK_S", 0.05, create=True):
+            live = self.container(docker, "live-8300", "running", gpus=(3,))
+            live.update(native=False, cname="b70-live-8300", docker_sock="")
+            release, asker = threading.Event(), []
+
+            def late_exited(names, sock="", timeout=10):
+                asker.append(threading.current_thread())
+                release.wait(10)
+                return {n: {"running": False, "exitcode": 1, "status": "exited"} for n in names}
+
+            reconcile = runtime.reconcile_stale_stops
+
+            def answer_lands_now(*args, **kw):  # after the snapshot's copy, before its live loop
+                release.set()
+                asker[0].join(10)
+                return reconcile(*args, **kw)
+
+            with mock.patch.object(runtime, "docker_containers_status", late_exited), \
+                    mock.patch.object(runtime, "reconcile_stale_stops", answer_lands_now):
+                runtime.servers_snapshot()
+            self.assertIn(runtime.RUNNING[live["id"]]["status"], runtime.LIVE_STATES)
+
     def test_docker_that_does_not_answer_leaves_entries_blocking(self):
         for broken in ("down", "hang"):
             with self.subTest(broken), \

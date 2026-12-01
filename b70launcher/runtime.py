@@ -796,20 +796,20 @@ def servers_snapshot():
     for e in entries:
         if e.get("status") in HOLDING_STATES and e.get("cname") and not e.get("native"):
             groups.setdefault(e.get("docker_sock", ""), []).append(e["cname"])
-    statuses, lock = {sock: None for sock in groups}, threading.Lock()
+    answers, lock = {}, threading.Lock()
 
     def ask(sock, names):
         got = docker_containers_status(names, sock, STALE_CHECK_S)
         with lock:
-            statuses[sock] = got
+            answers[sock] = got
 
     askers = [threading.Thread(target=ask, args=item, daemon=True) for item in groups.items()]
     for t in askers:
         t.start()
     for t in askers:
         t.join(STALE_CHECK_S + 1)
-    with lock:  # a late answer must not change what this snapshot decides on
-        statuses = dict(statuses)
+    with lock:  # a late answer lands in `answers` only, never in what this snapshot decides on
+        statuses = {sock: answers.get(sock) for sock in groups}
     reconcile_stale_stops(statuses, entries)
     changed = False
     for e in entries:
