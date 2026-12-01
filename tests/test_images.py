@@ -159,6 +159,18 @@ class _ApiHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
+        if srv.drip:
+            # a listener that is not really Docker, or a daemon at the end of its
+            # patience: one byte per interval, never a read timeout. The caller
+            # hangs up when its own budget is spent, which is the point.
+            for byte in body:
+                try:
+                    self.wfile.write(bytes((byte,)))
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+                time.sleep(srv.drip)
+            return
         self.wfile.write(body)
 
 
@@ -185,7 +197,7 @@ class EngineApi:
     """
 
     def __init__(self, unpacked=None, content=1024, available=True, status=200,
-                 image_id=None, name=None):
+                 image_id=None, name=None, drip=0.0):
         self.dir = TMP / f"engine-api-{time.time_ns()}"
         self.dir.mkdir()
         self.path = str(self.dir / (name or "docker.sock"))
@@ -193,6 +205,7 @@ class EngineApi:
         self.server = _UnixHTTPServer(self.path, _ApiHandler)
         self.server.requests = []
         self.server.status = status
+        self.server.drip = drip
         self.server.content = content
         self.server.image_id = self.image_id
         manifest = {"ID": self.image_id, "Kind": "image", "Available": available,
@@ -343,6 +356,18 @@ if cmd == "info":
     if sock or not root:
         finish(1)
     say(root + "\n")
+    finish(0)
+
+if cmd == "context":
+    # `docker context inspect --format '{{.Endpoints.docker.Host}}'`: the CLI's
+    # current context (DOCKER_CONTEXT, else config.json's currentContext) is
+    # what "the default daemon" means — rootless and Docker Desktop for Linux
+    # both live there, on a socket that is not /var/run/docker.sock
+    endpoint = env("FAKE_CONTEXT_ENDPOINT", "unix:///var/run/docker.sock")
+    if endpoint == "fail":
+        fail('error during connect: context "' + env("DOCKER_CONTEXT", "default")
+             + '" does not exist', 1)
+    say(endpoint + "\n")
     finish(0)
 
 if cmd == "image":
@@ -1341,6 +1366,88 @@ class TestTheCopyWritesUnpackedBytes(ImageCase):
         self.assertEqual(images.engine_socket("", {"DOCKER_CONTEXT": "default"}), "/var/run/docker.sock")
         self.assertIsNone(images.engine_socket("tcp://10.0.0.2:2375"))
 
+    def test_a_copy_that_does_not_fit_never_leads_with_a_refused_command(self):
+        """Seen live: the question said 12.1 GiB left, under the 21.3 GiB floor,
+        and offered `--pull` first — which the launch then refused as
+        `disk_low`. When it does not fit, the next steps make room, and the only
+        command offered is the explicit override."""
+        api = self._api(unpacked=self.UNPACKED, content=self.CONTENT)  # noqa: F841 — the store
+        copy = self._copy(FAKE_SIZE=str(self.CONTENT))
+        facts = self._facts(copy)                      # 34.5 GiB free, floor 21.4 GB
+        self.assertFalse(facts["ok"])
+        failure = le.image_not_pulled(self.image, "qwen38-27b", "exl3", facts=facts,
+                                      target_sock=self.SOCK)
+        self.assertIn("writes about " + le.human_bytes(self.UNPACKED), failure.message)
+        self.assertEqual(len(failure.next_step), 3)
+        self.assertIn("Free space on", failure.next_step[0])
+        self.assertIn("exl3_data_root", failure.next_step[1])
+        self.assertIn("--pull-anyway", failure.next_step[-1])
+        for step in failure.next_step:
+            if "--pull" in step:
+                self.assertIn("--pull-anyway", step,
+                              f"a step offers the command the launch refuses: {step}")
+        # and a copy that fits still leads with the copy
+        roomy = self._facts(copy, free=80 * GIB)
+        self.assertTrue(roomy["ok"])
+        steps = le.image_not_pulled(self.image, "qwen38-27b", "exl3", facts=roomy,
+                                    target_sock=self.SOCK).next_step
+        self.assertIn("Copy it there and launch", steps[0])
+        self.assertIn("--pull`", steps[0])
+
+    def test_the_current_context_is_the_daemon_the_cli_would_use(self):
+        """`docker context use rootless` and Docker Desktop for Linux make the
+        current context the daemon the CLI talks to — on a socket that is not
+        /var/run/docker.sock. Reading the store type from one daemon and the
+        unpacked size from another would label another image's size exact."""
+        api = self._api(unpacked=self.UNPACKED, content=self.CONTENT)
+        self._env(DOCKER_HOST="")           # nothing in the environment: the context decides
+        copy = self._copy(FAKE_SIZE=str(self.CONTENT), FAKE_CONTEXT_ENDPOINT=api.host)
+        self.assertEqual(images.engine_socket(""), api.path)
+        self.assertEqual(copy["unpacked_bytes"], self.UNPACKED)
+        self.assertTrue(copy["exact"])
+        self.assertEqual(api.requests, [f"/images/{self.image}/json?manifests=1"])
+
+    def test_docker_host_wins_over_the_current_context(self):
+        """The CLI gives DOCKER_HOST priority over the current context, so the
+        size is read from the daemon the image commands went to — and from only
+        that one."""
+        api = self._api(unpacked=self.UNPACKED, content=self.CONTENT)
+        other = self._api(unpacked=self.UNPACKED, content=self.CONTENT, name="other.sock")
+        self._env(DOCKER_HOST=api.host)
+        self._fake_docker(**dict(self.COPY, FAKE_SIZE=str(self.CONTENT),
+                                 FAKE_DRIVER_STATUS=self.CONTAINERD,
+                                 FAKE_CONTEXT_ENDPOINT=other.host))
+        record = images.daemon_info("")
+        self.assertEqual(record, {"socket": api.path, "kind": "containerd"})
+        copy = images.copy_source(self.image, self.SOCK)
+        self.assertEqual(copy["unpacked_bytes"], self.UNPACKED)
+        self.assertEqual(len(api.requests), 1, "the DOCKER_HOST daemon was not the one asked")
+        self.assertEqual(other.requests, [], "the current context's daemon was read too")
+
+    def test_a_remote_current_context_is_not_read_locally(self):
+        """A context that names another computer (`tcp://…`) has no socket here:
+        the copy is estimated, never read from /var/run/docker.sock instead."""
+        self._env(DOCKER_HOST="", DOCKER_CONTEXT="")
+        self._fake_docker(**dict(self.COPY, FAKE_SIZE=str(self.CONTENT),
+                                 FAKE_DRIVER_STATUS=self.CONTAINERD,
+                                 FAKE_CONTEXT_ENDPOINT="tcp://10.0.0.2:2375"))
+        self.assertIsNone(images.engine_socket(""),
+                          "a remote context was read from the local default socket")
+        copy = images.copy_source(self.image, self.SOCK)
+        self.assertFalse(copy["exact"])
+        self.assertGreater(copy["unpacked_bytes"], self.CONTENT * 2,
+                           "the compressed size was used as the disk cost")
+
+    def test_a_socket_that_drips_bytes_cannot_stall_the_launch(self):
+        """A socket timeout is per read, not per call: one byte at a time would
+        hold /api/launch and /api/state for minutes. The whole read is bounded."""
+        drip = EngineApi(unpacked=self.UNPACKED, content=self.CONTENT, drip=0.05).start()
+        self.addCleanup(drip.stop)
+        started = time.monotonic()
+        self.assertIsNone(images.api_unpacked(self.image, sock=drip.path, timeout=0.2))
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 1.0, f"the read overran its budget by {elapsed:.1f} s")
+
     def test_the_copy_progress_counts_the_stream_not_the_unpacked_size(self):
         """Two different quantities, one copy: the stream is what `save` exports
         (the compressed blobs on a containerd store), the disk cost is what
@@ -1459,6 +1566,28 @@ class TestConsentQuestion(ImageCase):
         self.assertEqual(len(launches), 2, "the question was answered but nothing was relaunched")
         self.assertFalse(launches[0].get("pull"))
         self.assertTrue(launches[1].get("pull"))
+
+    def test_a_copy_that_does_not_fit_is_not_offered_as_a_question(self):
+        """The yes relaunches with `--pull`, which the daemon answers with
+        `disk_low` when the copy does not fit: asking is offering a command the
+        launcher refuses. The failure's own steps say what to free or move."""
+        stopped = {"id": "img-test-vllm", "status": "exited",
+                   "error_code": "image_not_pulled",
+                   "error_title": "The engine image is not downloaded yet",
+                   "error": "engine:1 is in your main Docker store, but not in this one.",
+                   "error_next": ["Free space on /data/nvme/docker/exl3-docker: ...",
+                                  "Or set \"exl3_data_root\" ...",
+                                  "Or go ahead anyway: `b70 launch img-test -e vllm --pull "
+                                  "--pull-anyway`"],
+                   "copy_from": "", "disk_ok": False, "need_bytes": 24 * GIB,
+                   "free_bytes": 34 * GIB, "unpacked_bytes": 24 * GIB}
+        client = _CliClient([[], [stopped]])
+        rc, out, err = self._run(client, "--no-test")
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.asked, [], "a copy that does not fit was offered anyway")
+        self.assertIn("Free space on", err)
+        self.assertEqual(len([path for path, _o in client.posts if path == "/api/launch"]), 1,
+                         "the refused launch was retried")
 
     def test_a_no_to_the_question_starts_nothing(self):
         stopped = {"id": "img-test-vllm", "status": "exited", "error_code": "image_not_pulled",
@@ -1621,6 +1750,20 @@ class TestTheMissingImageAsk(unittest.TestCase):
         body = self.body()
         guard = body.split("confirm(", 1)[0]
         self.assertIn("entry.model_id!==S.model||entry.engine!==S.engine", guard)
+
+    def test_a_copy_that_does_not_fit_is_not_relaunched_from_the_app(self):
+        """The app's confirm relaunches with `pull: true` too. When the entry
+        says the copy does not fit (`disk_ok: false`), neither question may
+        offer it: the failure carries the ways to make room."""
+        body = self.body()
+        guard = body.split("confirm(", 1)[0]
+        self.assertIn("disk_ok===false", guard,
+                      "the app asked to copy an image the launcher will refuse")
+        self.assertIn("error('action-error',entry.error)", guard)
+        text = WEB.read_text(encoding="utf-8")
+        # the pre-launch question has the same rule
+        self.assertIn("if(d.disk_ok===false)throw err;", text)
+        self.assertEqual(text.count("disk_ok===false"), 2)
 
     def test_the_ask_holds_no_settings_of_its_own(self):
         # only the entry id: settings stored here are exactly what goes stale

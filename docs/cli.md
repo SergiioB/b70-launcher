@@ -238,7 +238,9 @@ dockerd is only up during a launch, so when it was not running yet the question
 comes from the entry instead: `b70 launch` shows the same numbers and, on a yes,
 relaunches with `--pull`. A pull or copy that would leave the store under
 10 GiB or under 10% of the disk free is refused with the shortfall named;
-`--pull-anyway` goes ahead anyway.
+`--pull-anyway` goes ahead anyway. When it will not fit, no question is asked
+at all (the yes would only be refused): the failure's next steps are what to
+free or where to move the store, and the override command last.
 
 A copy is proved before anything runs under it: Docker's `save | load` keeps
 neither the digest nor the image id (the main store reports the registry's

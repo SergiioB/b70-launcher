@@ -84,7 +84,7 @@ STORE_UNKNOWN_TTL_S = 60     # … but a daemon that would not say is asked agai
 
 _SIZE_CACHE = {}             # image reference -> (epoch, {"compressed_bytes", …} | None, ttl)
 _PENDING = {}                # image reference -> (the probe thread, when it started)
-_STORE_CACHE = {}            # socket -> (epoch, "containerd" | "classic" | None, ttl)
+_STORE_CACHE = {}            # socket -> (epoch, {"socket", "kind"}, ttl)
 _LOCK = threading.Lock()
 
 
@@ -454,24 +454,75 @@ def _strings(value):
             yield from _strings(item)
 
 
-def store_kind(sock="", timeout=8):
-    """``"containerd"``, ``"classic"`` or None (that daemon would not say).
+def unix_path(host):
+    """``unix:///run/d.sock`` -> ``/run/d.sock``; anything else -> None.
 
-    With the containerd image store — the default on a fresh Docker 29 —
-    ``docker info``'s ``DriverStatus`` carries
-    ``["driver-type","io.containerd.snapshotter.v1"]``; a daemon on the legacy
-    graphdrivers reports its own pairs (Backing Filesystem, Native Overlay
-    Diff, …) and no driver-type.
+    Only a unix socket is a daemon on this computer: ``tcp://``, ``ssh://`` and
+    ``npipe://`` endpoints are somewhere else, so there is no file to open."""
+    host = str(host or "").strip()
+    if not host.startswith("unix://"):
+        return None
+    return host[len("unix://"):] or None
 
-    The image document cannot answer this. `docker image inspect` never prints
-    ``Manifests`` (the CLI has no ``--manifests`` flag) whatever the store is,
-    so a missing field there says nothing — asking the daemon which store it
-    uses is the only honest way to read its ``Size``."""
-    key = str(sock or "")
-    with _LOCK:
-        hit = _STORE_CACHE.get(key)
-        if hit and time.time() - hit[0] < hit[2]:
-            return hit[1]
+
+def current_context_host(environ=None, timeout=8):
+    """What the CLI's *current docker context* names, or None when it will not say.
+
+    `docker context inspect --format '{{.Endpoints.docker.Host}}'` resolves the
+    context exactly as the CLI does — ``DOCKER_CONTEXT`` when it is set, else
+    ``currentContext`` from ``~/.docker/config.json`` (or ``$DOCKER_CONFIG``) —
+    and that is what "the default daemon" means: `docker context use rootless`
+    and Docker Desktop for Linux are both just a non-default current context.
+    Reading ``/var/run/docker.sock`` there would be a different daemon, and its
+    image sizes would be labelled as this one's."""
+    try:
+        result = subprocess.run(["docker", "context", "inspect", "--format",
+                                 "{{.Endpoints.docker.Host}}"],
+                                capture_output=True, text=True, timeout=timeout,
+                                env=None if environ is None else dict(environ))
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    host = result.stdout.strip() if result.returncode == 0 else ""
+    return host or None
+
+
+def cli_endpoint(sock="", environ=None, timeout=8):
+    """The unix socket the docker CLI would reach for that daemon, or None.
+
+    ``sock`` is what the launcher passes to the CLI: an isolated daemon names
+    its own socket (``/run/…sock`` or ``unix:///run/…sock``), and everything
+    else is the default daemon, resolved the way the CLI resolves it —
+    ``DOCKER_HOST`` wins over the current context, which is asked from the CLI
+    itself (see :func:`current_context_host`). Only a unix endpoint is read:
+    ``tcp://``, ``ssh://``, ``npipe://`` and a named context that does not
+    resolve all answer None, and the caller falls back to its estimate."""
+    env = os.environ if environ is None else environ
+    sock = str(sock or "").strip()
+    if sock:
+        if sock.startswith("unix://"):
+            return unix_path(sock)
+        return None if "://" in sock else sock
+    host = str(env.get("DOCKER_HOST") or "").strip()
+    if host:                      # the CLI gives DOCKER_HOST priority over the context
+        return unix_path(host)
+    context = str(env.get("DOCKER_CONTEXT") or "").strip()
+    found = current_context_host(env, timeout=timeout)
+    if found is not None:
+        # an answered context is the daemon, even when it is not a unix socket
+        return unix_path(found)
+    # no answer at all: a context that was named but does not resolve is a
+    # daemon this computer cannot reach; with none named the CLI uses this one
+    return DEFAULT_SOCKET if not context or context == "default" else None
+
+
+def _probe_daemon(sock="", timeout=8):
+    """One look at the daemon the CLI would talk to on ``sock``:
+    ``{"socket": its unix socket or None, "kind": "containerd" | "classic" | None}``.
+
+    Both answers are about the *same* daemon and are read together on purpose:
+    half of one (a store type from the context's daemon, a size from
+    ``/var/run/docker.sock``) is how another daemon's unpacked size gets
+    labelled exact."""
     kind = None
     try:
         result = subprocess.run(_docker_cmd(sock) + ["info", "--format", "{{json .DriverStatus}}"],
@@ -486,34 +537,54 @@ def store_kind(sock="", timeout=8):
         if isinstance(pairs, list) and pairs:
             flat = " ".join(_strings(pairs))
             kind = "containerd" if CONTAINERD_MARKER in flat else "classic"
-    ttl = STORE_TTL_S if kind else STORE_UNKNOWN_TTL_S
+    return {"socket": cli_endpoint(sock, timeout=timeout), "kind": kind}
+
+
+def daemon_info(sock="", timeout=8):
+    """Cached :func:`_probe_daemon` — the socket and the store type of one daemon.
+
+    A daemon's store type and endpoint do not change under it, so they are
+    remembered per socket (for a shorter while when it would not say, so a
+    daemon that comes up later is asked again)."""
+    key = str(sock or "")
     with _LOCK:
-        _STORE_CACHE[key] = (time.time(), kind, ttl)
-    return kind
+        hit = _STORE_CACHE.get(key)
+        if hit and time.time() - hit[0] < hit[2]:
+            return dict(hit[1])
+    record = _probe_daemon(sock, timeout=timeout)
+    ttl = STORE_TTL_S if record["kind"] else STORE_UNKNOWN_TTL_S
+    with _LOCK:
+        _STORE_CACHE[key] = (time.time(), record, ttl)
+    return dict(record)
+
+
+def store_kind(sock="", timeout=8):
+    """``"containerd"``, ``"classic"`` or None (that daemon would not say).
+
+    With the containerd image store — the default on a fresh Docker 29 —
+    ``docker info``'s ``DriverStatus`` carries
+    ``["driver-type","io.containerd.snapshotter.v1"]``; a daemon on the legacy
+    graphdrivers reports its own pairs (Backing Filesystem, Native Overlay
+    Diff, …) and no driver-type.
+
+    The image document cannot answer this. `docker image inspect` never prints
+    ``Manifests`` (the CLI has no ``--manifests`` flag) whatever the store is,
+    so a missing field there says nothing — asking the daemon which store it
+    uses is the only honest way to read its ``Size``."""
+    return daemon_info(sock, timeout=timeout)["kind"]
 
 
 def engine_socket(sock="", environ=None):
-    """The unix socket the Engine API of that daemon answers on, or None.
+    """The unix socket that daemon's Engine API answers on, or None.
 
-    ``sock`` is what the launcher passes to the docker CLI: an isolated daemon
-    names its own socket (``/run/…sock`` or ``unix:///run/…sock``), and the
-    default daemon is ``DOCKER_HOST``'s unix path or ``/var/run/docker.sock``.
-    A daemon reached some other way — ``tcp://``, ``ssh://``, or a named docker
-    context — is never reached over a local socket: there is no file to open,
-    and the caller falls back to its estimate."""
-    env = os.environ if environ is None else environ
-    sock = str(sock or "").strip()
-    if sock:
-        if sock.startswith("unix://"):
-            return sock[len("unix://"):] or None
-        return None if "://" in sock else sock
-    context = str(env.get("DOCKER_CONTEXT") or "").strip()
-    if context and context != "default":
-        return None
-    host = str(env.get("DOCKER_HOST") or "").strip()
-    if host:
-        return (host[len("unix://"):] or None) if host.startswith("unix://") else None
-    return DEFAULT_SOCKET
+    The daemon, not just the socket: this is resolved exactly as the CLI was
+    told to reach it (see :func:`cli_endpoint`), and cached with the store type
+    so a size is always read from the daemon the rest of the numbers came from.
+    ``environ`` (tests) answers from the given environment instead of the
+    process's, without the cache."""
+    if environ is not None:
+        return cli_endpoint(sock, environ)
+    return daemon_info(sock)["socket"]
 
 
 class _UnixHTTPConnection(http.client.HTTPConnection):
@@ -529,6 +600,24 @@ class _UnixHTTPConnection(http.client.HTTPConnection):
         self.sock.connect(self._path)
 
 
+def _api_document(image, sock, timeout, box):
+    """Read that daemon's image document into ``box["doc"]`` (a thread body)."""
+    path = engine_socket(sock)
+    if not path:
+        return
+    url = f"/images/{urllib.parse.quote(str(image), safe=':@/')}/json?manifests=1"
+    connection = _UnixHTTPConnection(path, timeout=timeout)
+    try:
+        connection.request("GET", url, headers={"User-Agent": USER_AGENT})
+        response = connection.getresponse()
+        if response.status == 200:
+            box["doc"] = json.loads(response.read(4 << 20) or b"null")
+    except (OSError, http.client.HTTPException, ValueError):
+        return
+    finally:
+        connection.close()
+
+
 def api_unpacked(image, sock="", timeout=HTTP_TIMEOUT_S):
     """The unpacked snapshot bytes of ``image``, asked of the daemon's own
     Engine API, or None.
@@ -540,26 +629,25 @@ def api_unpacked(image, sock="", timeout=HTTP_TIMEOUT_S):
     compressed content. Without the query parameter the field is not sent; the
     CLI has no flag for it at all.
 
+    The *whole* exchange is bounded by ``timeout``, not each read: a socket
+    timeout is per read, so something that drips a byte at a time (a daemon
+    under load, a listener that is not Docker at all) would otherwise hold
+    ``/api/launch`` and ``/api/state`` for as long as it liked. The read runs in
+    a daemon thread that is abandoned if it overruns, so a caller never waits
+    past its budget.
+
     Nothing here raises: no socket, a closed one, a non-unix daemon, a 404 for
     an image the store no longer holds — all answer None, and the caller says
     "estimate"."""
-    path = engine_socket(sock)
-    if not path:
-        return None
-    url = f"/images/{urllib.parse.quote(str(image), safe=':@/')}/json?manifests=1"
-    connection = _UnixHTTPConnection(path, timeout=timeout)
-    try:
-        connection.request("GET", url, headers={"User-Agent": USER_AGENT})
-        response = connection.getresponse()
-        if response.status != 200:
-            return None
-        doc = json.loads(response.read(4 << 20) or b"null")
-    except (OSError, http.client.HTTPException, ValueError):
-        return None
-    finally:
-        connection.close()
-    return (_manifest_unpacked((doc or {}).get("Manifests") if isinstance(doc, dict) else None)
-            or None)
+    box = {}
+    thread = threading.Thread(target=_api_document, args=(image, sock, timeout, box),
+                              daemon=True, name=f"image-api-{str(image)[:24]}")
+    thread.start()
+    thread.join(timeout)
+    if thread.is_alive():
+        return None          # over budget: an estimate is worth more than a stall
+    doc = box.get("doc")
+    return _manifest_unpacked(doc.get("Manifests") if isinstance(doc, dict) else None) or None
 
 
 def disk_cost(image, sock="", timeout=20):

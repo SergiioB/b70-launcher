@@ -1476,8 +1476,14 @@ def _pull_cost_line(body):
 def _ask_to_pull(body, g):
     """A missing engine image is never pulled behind the user's back: on a
     terminal, show what is missing — the download, the space it takes and the
-    free space where it lands — and ask; scripts need --pull."""
-    if body.get("error_code") != "image_not_pulled" or g.json or not (sys.stdin.isatty() and _TTY):
+    free space where it lands — and ask; scripts need --pull.
+
+    Not asked when ``disk_ok`` is false: the yes relaunches with ``--pull``,
+    which the daemon answers with ``disk_low`` — the question would offer a
+    command the launcher refuses. The failure already carries the ways to make
+    room, and ``--pull-anyway`` is the explicit override."""
+    if (body.get("error_code") != "image_not_pulled" or body.get("disk_ok") is False
+            or g.json or not (sys.stdin.isatty() and _TTY)):
         return False
     _print_failure(body)
     verb = "Copy" if body.get("copy_from") is not None else "Download"
