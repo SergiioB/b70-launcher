@@ -32,6 +32,7 @@ CLIENT_CACHE = {"ts": 0.0, "data": []}
 # suite. Caching stays tied to the real roots only.
 SYSFS_ROOT = "/sys"
 PROC_ROOT = "/proc"
+ANCESTOR_DEPTH = 64  # parents followed per client when attributing it to an engine
 
 
 def _render_accessible(name):
@@ -475,14 +476,33 @@ DESKTOP_EXE_PATTERN = (
 DESKTOP_EXE_RE = re.compile(DESKTOP_EXE_PATTERN, re.I)
 
 
+def invalidate_clients():
+    """Forget the cached client list: the launcher just started or ended an
+    engine, so what /proc showed up to 10 s ago is no longer the truth."""
+    CLIENT_CACHE["ts"] = 0
+
+
+def owned_by(client, owned_pids):
+    """Whether a client row belongs to one of the launcher's own engines.
+
+    An engine's recorded pid is its launcher-spawned leader (``vllm``), but the
+    process that holds the render node is often a child (``VLLM::EngineCore``,
+    a llama.cpp or XeStrata worker). A client belongs to an engine when that
+    pid is the client's own or one of its ancestors. Ancestry, not process
+    group: a worker that calls ``setsid()`` leaves its group and session but
+    keeps its parent. ``ancestors`` is filled in by :func:`gpu_clients`."""
+    return client["pid"] in owned_pids or any(a in owned_pids for a in client.get("ancestors") or ())
+
+
 def gpu_clients(proc_root=None):
     """Rich per-client GPU rows: every render-node holder, desktop included.
 
     ``proc_root`` defaults to :data:`PROC_ROOT`.
 
     Each row is ``{"pid", "exe", "name", "render", "cid", "cgroup", "desktop",
-    "vram_mib", "uid", "container", "stoppable"}``, one row per (pid, render
-    node, DRM client id). ``desktop`` marks recognized desktop shells,
+    "vram_mib", "uid", "container", "stoppable", "ancestors"}``, one row per
+    (pid, render node, DRM client id). ``ancestors`` is the parent chain,
+    nearest first, init excluded, bounded and cycle-safe. ``desktop`` marks recognized desktop shells,
     compositors, browser/Electron helpers, sub-512 MiB clients, and children
     sharing a desktop app's DRM client id (a child that inherited a desktop
     app's render fd shares that app's client id — it is the desktop's client,
@@ -497,10 +517,20 @@ def gpu_clients(proc_root=None):
 import glob,json,os,re,sys
 PROC=sys.argv[1]
 QUIET_KIB=int(sys.argv[2])
+DEPTH=int(sys.argv[3])
 desktop=re.compile(__DESKTOP_PATTERN__,re.I)
 def _kib(l):
  try:return int(l.split(":",1)[1].split()[0])
  except (IndexError,ValueError):return 0
+def _ppid(pid):
+ try:
+  with open(PROC+"/"+str(pid)+"/stat") as stream: return int(stream.read().rsplit(")",1)[1].split()[1])
+ except (OSError,ValueError,IndexError): return 0
+def _ancestors(pid):
+ seen={pid};out=[];cur=_ppid(pid)
+ while cur>1 and cur not in seen and len(out)<DEPTH:
+  seen.add(cur);out.append(cur);cur=_ppid(cur)
+ return out
 procs=[];desktop_ids=set()
 for proc in glob.glob(PROC+"/[0-9]*"):
  try:
@@ -539,22 +569,23 @@ for proc in glob.glob(PROC+"/[0-9]*"):
    quiet=True
   if quiet:
    desktop_ids.update(k for k in clients if k[1])
-  procs.append((int(os.path.basename(proc)),exe,clients,quiet,os.stat(proc).st_uid,
-                open(proc+"/cgroup").read()))
+  pid=int(os.path.basename(proc))
+  procs.append((pid,exe,clients,quiet,os.stat(proc).st_uid,
+                open(proc+"/cgroup").read(),_ancestors(pid)))
  except OSError: pass
 out=[]
-for pid,exe,clients,quiet,uid,cg in procs:
+for pid,exe,clients,quiet,uid,cg,anc in procs:
  for (node,cid),v in sorted(clients.items()):
   desk=quiet or (bool(cid) and (node,cid) in desktop_ids)
   out.append({"pid":pid,"exe":exe,"name":exe,"render":node,"cid":cid,"cgroup":cg,
               "desktop":bool(desk),"vram_mib":round(max(v[0],v[1])/1024,1),
-              "uid":uid,"stoppable":not desk})
+              "uid":uid,"stoppable":not desk,"ancestors":anc})
 print(json.dumps(out))
 '''.replace("__DESKTOP_PATTERN__", json.dumps(DESKTOP_EXE_PATTERN))
     py = shutil.which("python3")
     if not py:
         return []
-    argv = [py, "-c", code, proc_root, str(CLIENT_VRAM_QUIET_KIB)]
+    argv = [py, "-c", code, proc_root, str(CLIENT_VRAM_QUIET_KIB), str(ANCESTOR_DEPTH)]
     data = []
     for command in ([["sudo", "-n"] + argv] if shutil.which("sudo") else []) + [argv]:
         try:
@@ -643,7 +674,7 @@ def enrich_busy(preflight, owned_gpus=(), owned_cnames=(), owned_pids=()):
     all_clients = gpu_clients()
     # desktop shells hold a render node but are not a busy workload — they only
     # feed the display/desktop_vram fields and the stoppable-clients list
-    clients = [p for p in all_clients if not p.get("desktop") and p["pid"] not in owned_pids
+    clients = [p for p in all_clients if not p.get("desktop") and not owned_by(p, owned_pids)
                and not any(cid in p.get("cgroup", "") for cid in owned_ids)]
     # every detected client for the UI, sanitized (no cgroup/cmdline): what is
     # on each card and whether it is a stoppable inference process vs desktop

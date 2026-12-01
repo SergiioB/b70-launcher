@@ -154,7 +154,7 @@ def _launch(cfg):
         built['harness_line'] = harness.harness_line(cfg, built)
         built['id'] = built['rid']
         return built, 200
-    hardware.CLIENT_CACHE["ts"] = 0
+    hardware.invalidate_clients()
     hardware.PREFLIGHT_CACHE["ts"] = 0
     hardware.VRAM_CACHE.clear()
     check = runtime.preflight()
