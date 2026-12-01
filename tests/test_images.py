@@ -1,20 +1,20 @@
-"""Engine images: what an image costs before a launch asks for it.
+"""Engine images: the numbers a pull commits to, where an image already is,
+and what a recorded load time covers.
 
-One defect from a real end-to-end run on a 2x B70 desktop per class:
+Four defects from a real end-to-end run on a 2x B70 desktop, one class each:
 
   1. a configured ``llama_bin`` that is gone warned about nothing and quietly
      became a container launch;
-  2. the download question said "several GB" and never looked at the disk that
+  2. an isolated daemon (EXL3) called an image "not on this computer" while the
+     main Docker store held the same pinned digest — it is copied, not pulled;
+  3. the download question said "several GB" and never looked at the disk that
      receives it: the compressed size now comes from the registry manifest, the
      unpacked size is a stated estimate, the free space is read from that store,
-     and a pull that would leave it under 10 GiB / 10%% free is refused unless
+     and a pull that would leave it under 10 GiB / 10% free is refused unless
      the user passes ``--pull-anyway``;
-  3. an isolated daemon (EXL3) called an image "not on this computer" while the
-     main Docker store held the same pinned digest — it is copied, not pulled.
-
-Real numbers behind them: llama.cpp 4.0 GiB compressed -> 16.1 GiB unpacked,
-exl3 7.2 -> 31.8 GiB, both of which once landed on a Docker disk holding other
-containers' data.
+  4. ``load-history.json`` recorded the image download as load time
+     (``muse-glimmer:llamacpp`` 376.6 s vs ``ornith-35b-gguf:llamacpp`` 122.4 s
+     for the same image and card).
 
 No real Docker, no real registry, no GPU: ``docker`` is a Python script on PATH
 in a temp dir that answers `info`, `image`, `save`, `load`, `pull` and `run` and
@@ -535,6 +535,58 @@ class TestLocalCopy(ImageCase):
 
 
 # ================================================ F9: what a load time covers
+
+class TestLoadTime(ImageCase):
+    """`load_s` is the engine's load, not the download that came before it."""
+
+    def _entry(self, rid, **extra):
+        log = TMP / f"img-{rid}.log"
+        log.write_text("ENGINE STARTED\n")
+        now = time.time()
+        entry = {"id": rid, "status": "starting", "model": "Muse", "model_id": "muse-glimmer",
+                 "model_name": "Muse", "served_name": "muse", "engine": "llamacpp", "kind": "gguf",
+                 "cfg": {"no_test": True}, "test": {"state": "passed"}, "cname": "", "native": True,
+                 "proc": None, "pid": None, "log": str(log), "port": support_env.free_port(),
+                 "endpoint": "http://127.0.0.1:1/v1", "started": "s", "started_at": now - 400,
+                 "launch_ts": now - 400, "engine_started_at": now - 20, "ready_at": None,
+                 "phase": "loading weights", "cmd": "/opt/llama-server -m x.gguf", "gpus": [0],
+                 "tokens_in": 0, "tokens_out": 0, "requests": 0, "_metrics_ts": now,
+                 "pull": {"finished": now - 30, "pct": 100}}
+        entry.update(extra)
+        runtime.RUNNING[rid] = entry
+        self.addCleanup(lambda: runtime.RUNNING.pop(rid, None))
+        return entry
+
+    def test_load_time_starts_when_the_engine_starts_not_at_launch_accept(self):
+        entry = self._entry("muse-glimmer-llamacpp-8101")
+        with mock.patch.object(runtime, "engine_models", return_value=["muse"]):
+            ready = _wait(lambda: next((e for e in runtime.servers_snapshot()
+                                        if e["id"] == entry["id"] and e["status"] == "running"), None))
+        self.assertIsNotNone(ready, "the entry never became ready")
+        self.assertLess(entry["load_s"], 60, "the image download was counted as load time")
+        self.assertGreater(entry["load_s"], 5)
+        history = json.loads(runtime.LOAD_HISTORY_PATH.read_text())
+        self.assertLess(history["muse-glimmer:llamacpp"][-1], 60)
+        self.assertEqual(ready["engine_started_at"], entry["engine_started_at"])
+
+    def test_a_download_in_progress_is_not_reported_as_a_slow_load(self):
+        entry = self._entry("muse-glimmer-llamacpp-8102", engine_started_at=None,
+                            launch_ts=time.time() - 2000,
+                            pull={"finished": None, "pct": 12})
+        self.assertFalse(le.slow_load(entry), "a download is not a slow load")
+        entry["pull"] = {"finished": time.time(), "pct": 100}
+        entry["engine_started_at"] = None
+        entry["launch_ts"] = time.time() - 5000
+        note = le.slow_load(entry)
+        self.assertIsNotNone(note)
+        self.assertIn("This load has taken", note.message)
+
+    def test_elapsed_prefers_the_engine_start(self):
+        now = time.time()
+        entry = {"launch_ts": now - 400, "engine_started_at": now - 20}
+        self.assertAlmostEqual(le.elapsed_s(entry, now), 20, delta=1)
+        self.assertAlmostEqual(le.elapsed_s({"launch_ts": now - 400}, now), 400, delta=1)
+
 
 if __name__ == "__main__":
     unittest.main()

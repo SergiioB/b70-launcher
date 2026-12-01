@@ -715,6 +715,7 @@ def _start(entry, built):
         with LOCK:
             if entry["status"] != "starting":
                 return
+            entry["engine_started_at"] = time.time()
             with open(entry["log"], "ab") as log:
                 try:
                     entry["proc"] = subprocess.Popen(built["tokens"], env=env, stdout=log,
@@ -815,7 +816,8 @@ def servers_snapshot():
                 e["phase"] = "ready"
                 if e.get("ready_at") is None:
                     e["ready_at"] = time.time()
-                    started = e.get("launch_ts", e["ready_at"])
+                    # a download or a copy is not loading: measure the engine
+                    started = e.get("engine_started_at") or e.get("launch_ts", e["ready_at"])
                     e["load_s"] = round(e["ready_at"] - started, 1)
                     changed = True
                     sync = True

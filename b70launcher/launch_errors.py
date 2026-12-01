@@ -995,8 +995,11 @@ def usual_load(entry):
 
 
 def elapsed_s(entry, now=None):
+    """Seconds since the engine itself started. A launch that had to download
+    or copy its image first does not count that time as loading: ``load_s``,
+    ``load_expected_s`` and the slow-load note are all about the engine."""
     now = time.time() if now is None else now
-    start = entry.get("launch_ts") or entry.get("started_at")
+    start = entry.get("engine_started_at") or entry.get("launch_ts") or entry.get("started_at")
     return max(0, now - start) if start else None
 
 
@@ -1007,6 +1010,9 @@ def slow_load(entry, now=None):
     elapsed = elapsed_s(entry, now)
     if elapsed is None or entry.get("status") != "starting":
         return None
+    pull = entry.get("pull") or {}
+    if pull and not pull.get("finished"):
+        return None  # an image download is not a slow load
     expected = entry.get("load_expected_s")
     limit = max(expected * 2, expected + 120) if expected else DEFAULT_TIMEOUT_S
     if elapsed < limit:

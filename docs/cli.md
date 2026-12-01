@@ -221,6 +221,10 @@ of downloaded. A pull or copy that would leave the store under 10 GiB or under
 10% of the disk free is refused with the shortfall named; `--pull-anyway` goes
 ahead anyway.
 
+A recorded load time starts when the engine process or container starts, not
+when the launch was accepted, so an image download is never counted as load
+time in `b70 status` or in the "usually loads in about …" estimate.
+
 ### When a launch fails
 
 A launch that cannot start, or whose engine stops before it is ready, ends in

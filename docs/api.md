@@ -110,7 +110,10 @@ recipe snapshot — `quant`, `variant`, `found_name`, `custom`, `recipe_ver`,
 `/v1/models`). These fields never change after launch: later catalog, scan
 or settings edits do not rewrite an existing session (`served_name` is the
 one exception — the engine reports it at first ready). `image` is the container
-image the entry runs.
+image the entry runs. `engine_started_at` is when the engine process or
+container actually started (a download or copy before it is not part of the
+load), and `load_s` — recorded in `load-history.json` and turned into
+`load_expected_s`/`load_last_s` — is `ready_at - engine_started_at`.
 
 A session that stopped says why: `error` (one plain sentence), `error_code`,
 `error_title`, `error_next` (the fix steps), `exitcode` and `log_tail` (the last
