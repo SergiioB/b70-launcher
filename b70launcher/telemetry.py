@@ -11,6 +11,7 @@ import urllib.request
 from pathlib import Path
 from .paths import IS_WIN, USAGE_PATH, VERSION, atomic_write as _atomic_write
 from .locks import LOCK, USAGE_LOCK
+from . import hardware
 from .hardware import power_probe
 from .runtime import RUNNING
 UA = {"User-Agent": f"b70-launcher/{VERSION}"}
@@ -192,7 +193,7 @@ def vram_probe():
     """Best real VRAM reading the OS exposes, with its source. None = not exposed."""
     if IS_WIN:
         return None
-    for usedp in sorted(glob.glob("/sys/class/drm/card*/device/mem_info_vram_used")):
+    for usedp in sorted(glob.glob(f"{hardware.SYSFS_ROOT}/class/drm/card*/device/mem_info_vram_used")):
         try:
             used = int(Path(usedp).read_text().strip())
             totalp = Path(usedp).parent / "mem_info_vram_total"

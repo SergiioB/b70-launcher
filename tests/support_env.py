@@ -22,6 +22,14 @@ for folder in (FAKE_HOME, FAKE_STATE, EMPTY_BIN):
     folder.mkdir(parents=True)
 os.environ['HOME'] = str(FAKE_HOME)
 os.environ['XDG_STATE_HOME'] = str(FAKE_STATE)
+# every other per-user location a module reads (trash, HF token/cache, docker
+# rootless socket) also points into the temp tree, never the developer's own
+for var, sub in (('XDG_DATA_HOME', 'xdg-data'), ('XDG_CACHE_HOME', 'xdg-cache'),
+                 ('XDG_CONFIG_HOME', 'xdg-config'), ('XDG_RUNTIME_DIR', 'xdg-runtime'),
+                 ('HF_HOME', 'hf-home')):
+    os.environ[var] = str(TMPROOT / sub)
+for var in ('HF_TOKEN', 'HUGGING_FACE_HUB_TOKEN', 'HF_HUB_CACHE'):
+    os.environ.pop(var, None)
 os.environ['B70_UPDATE_URL'] = f'file://{TMPROOT}/no-such-version.json'
 os.environ.pop('DOCKER_HOST', None)
 os.environ.pop('DOCKER_CONTEXT', None)

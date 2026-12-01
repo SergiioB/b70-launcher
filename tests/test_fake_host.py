@@ -107,10 +107,18 @@ class TestNoGpuHost(unittest.TestCase):
         self.assertEqual(hardware.pcie_link("0000:0b:00.0", sysfs_root=fake_host.EMPTY_ROOT)["source"],
                          "unknown")
 
-    def test_telemetry_vram_probe_is_optional(self):
-        # the real probe reads /sys/class/drm; nothing in the suite may require it
-        value = telemetry.vram_probe()
-        self.assertTrue(value is None or isinstance(value, dict))
+    def test_power_and_vram_probes_read_the_fake_host(self):
+        # these probes used to read the literal /sys: on a real xe or amdgpu
+        # host they reported that machine's cards inside the suite
+        cards = hardware.power_probe()
+        if fake_host.want_empty():
+            self.assertEqual((cards, telemetry.vram_probe()), ([], None))
+            return
+        self.assertEqual([c["pci"] for c in cards], [address for address, _c, _r in fake_host.CARDS])
+        self.assertEqual({c["cap_w"] for c in cards}, {round(fake_host.POWER_CAP_UW / 1_000_000)})
+        vram = telemetry.vram_probe()
+        self.assertEqual((vram["used_mib"], vram["total_mib"]),
+                         (float(fake_host.VRAM_USED_MIB), float(fake_host.VRAM_TOTAL_MIB)))
 
 
 if __name__ == "__main__":

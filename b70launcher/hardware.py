@@ -7,7 +7,6 @@ stores ownership. Render-node clients identify non-desktop GPU workloads.
 Without a readable client, unowned VRAM above 4 GiB is a conservative
 fallback; it does not identify a workload.
 """
-import glob
 import json
 import re
 import sys
@@ -663,7 +662,7 @@ def _vram_mm(pci):
     used_gb = total_gb = None
     try:
         res = subprocess.run(["sudo", "-n", "cat",
-                              f"/sys/kernel/debug/dri/{pci}/tile0/vram_mm"],
+                              f"{SYSFS_ROOT}/kernel/debug/dri/{pci}/tile0/vram_mm"],
                              capture_output=True, text=True, timeout=3)
         if res.returncode == 0:
             avail = total = 0
@@ -684,7 +683,7 @@ def _act_freq(pci):
     """Actual GT clock in MHz. 0 means idle (RC6); only fall back to cur_freq, the clock the
     driver *requested* and which sits at the maximum on an idle card, when act_freq is absent."""
     for rel in ("tile0/gt0/freq0/act_freq", "tile0/gt0/freq0/cur_freq"):
-        v = _read_int(Path(f"/sys/bus/pci/devices/{pci}/{rel}"))
+        v = _read_int(Path(f"{SYSFS_ROOT}/bus/pci/devices/{pci}/{rel}"))
         if v is not None:
             return v
     return None
@@ -703,7 +702,7 @@ def power_probe():
             # never label every xe card "Arc Pro B70" (audit L6)
             labels[d.get("pci")] = (d.get("label").split(" (")[0] if d.get("label") else
                                     ("Arc Pro B70" if d.get("b70") else f"Intel GPU {i}"))
-    for hm in sorted(Path("/sys/class/hwmon").glob("hwmon*")):
+    for hm in sorted(Path(SYSFS_ROOT, "class", "hwmon").glob("hwmon*")):
         try:
             if (hm / "name").read_text().strip() != "xe":
                 continue
@@ -716,7 +715,7 @@ def power_probe():
             freq = _act_freq(pci)
             maxfreq = None
             for rel in ("tile0/gt0/freq0/max_freq", "tile0/gt0/freq0/rpn_freq"):
-                v = _read_int(Path(f"/sys/bus/pci/devices/{pci}/{rel}"))
+                v = _read_int(Path(f"{SYSFS_ROOT}/bus/pci/devices/{pci}/{rel}"))
                 if v:
                     maxfreq = v
                     break
@@ -754,7 +753,7 @@ def energy_uj(indices):
         return None
     total, idx, found = 0, 0, False
     want = {int(i) for i in indices}
-    for hm in sorted(Path("/sys/class/hwmon").glob("hwmon*")):
+    for hm in sorted(Path(SYSFS_ROOT, "class", "hwmon").glob("hwmon*")):
         try:
             if (hm / "name").read_text().strip() != "xe":
                 continue
@@ -767,20 +766,3 @@ def energy_uj(indices):
                 found = True
         idx += 1
     return total if found else None
-
-
-def vram_probe():
-    """Best real VRAM reading the OS exposes, with its source. None = not exposed."""
-    if IS_WIN:
-        return None
-    for usedp in sorted(glob.glob("/sys/class/drm/card*/device/mem_info_vram_used")):
-        try:
-            used = int(Path(usedp).read_text().strip())
-            totalp = Path(usedp).parent / "mem_info_vram_total"
-            total = int(totalp.read_text().strip()) if totalp.exists() else None
-            return {"used_mib": round(used / 1048576, 1),
-                    "total_mib": round(total / 1048576, 1) if total else None,
-                    "source": "sysfs"}
-        except Exception:
-            continue
-    return None

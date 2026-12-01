@@ -113,6 +113,10 @@ def install(tree_root=None):
         proc.mkdir(parents=True, exist_ok=True)   # exists, holds no pid
         hardware.PROC_ROOT = str(proc)
     hardware._render_accessible = lambda name: True
+    # xe debugfs VRAM needs root (`sudo -n cat`); the fake machine answers
+    # from its own numbers so no test ever forks sudo
+    hardware._vram_mm = lambda pci: (None, None) if want_empty() else (
+        round(VRAM_USED_MIB / 1024, 2), round(VRAM_TOTAL_MIB / 1024, 1))
     # The default /proc scan reads the real host and forks a client scanner (the
     # production path tries `sudo -n` first). Nothing in the suite may do that,
     # so the default view has no clients at all; a test that wants clients calls
