@@ -22,6 +22,7 @@ import http.server
 import io
 import json
 import os
+import shlex
 import signal
 import socket
 import subprocess
@@ -1127,45 +1128,43 @@ class TestContextDoesNotFit(LauncherStateCase):
             with self.subTest(line=line):
                 self.assertEqual(self._classify("INFO loading\n" + line + "\n").code, "engine_exited")
 
-    def test_nothing_left_for_the_cache_blocks_offers_only_what_can_help(self):
+    def test_nothing_left_for_the_cache_blocks_is_the_model_not_fitting(self):
+        """vLLM raises this when weights and workspace already exceed the budget:
+        no context is the culprit, so it stays an out-of-memory cause (as on main)."""
         line = ("ValueError: No available memory for the cache blocks. Try increasing `gpu_memory_utilization` when "
                 "initializing the engine (this flag also controls CPU memory reservation on the CPU backend, despite "
                 "its name). See https://docs.vllm.ai/en/latest/configuration/conserving_memory/ for more details.")
         failure = self._classify("INFO loading\n" + line + "\n")
-        self.assertEqual((failure.code, failure.title),
-                         ("ctx_too_large", "The context does not fit in the GPU memory"))
-        self.assertEqual(failure.message, "The engine stopped while loading: after the model and its workspace, no "
-                         "GPU memory is left for the KV cache, so no context fits.")
-        self.assertEqual(failure.details["cause"], line)
-        # with nothing for the cache no context and no KV dtype is small enough: neither is offered
-        self.assertFalse(any("--ctx" in s or "--kv" in s for s in failure.next_step))
-        self.assertEqual(failure.next_step, [
-            "Or launch on GPU 1, which is free: `b70 launch inkling2-mini -e vllm --gpus 1 --port 8000`. "
-            "GPU 0 drives the desktop, which leaves it less memory for the model.",
-            "Free the card: `b70 status` shows what uses each GPU, and `b70 stop --all` stops the engines this "
-            "launcher started.",
-            "Or close the other programs that use the GPU.",
-            "Read the full log: `b70 logs inkling2-mini-vllm-8000`."])
-        # nothing else to offer for a context that does not fit either: how to free the card
-        alone = self._classify(line + "\n", free_gpus=[])
-        self.assertEqual([s.split(":")[0] for s in alone.next_step],
-                         ["Free the card", "Or close the other programs that use the GPU.", "Read the full log"])
-        bare = self._classify(vllm_kv_log(value_error=KV_NO_ESTIMATE), free_gpus=[], kv_options=())
-        self.assertEqual([s.split(":")[0] for s in bare.next_step],
-                         ["Free the card", "Or close the other programs that use the GPU.", "Read the full log"])
+        self.assertEqual(failure.code, "oom")
+        self.assertIn("could not get enough GPU memory", failure.message)
 
-    def test_the_smaller_context_follows_the_estimate_and_never_the_build_floor(self):
-        self.assertEqual([le._ctx_that_fits(n) for n in (3792, 9000, 16384, 700, 600, 511, 0, None)],
-                         [3584, 8192, 16384, 640, 512, None, None, None])
-        failure = self._classify(vllm_kv_log(value_error=KV_VALUE_ERROR.replace("is 3792.", "is 511.")))
+    def test_the_smaller_context_follows_the_estimate_and_parses_back_to_itself(self):
+        self.assertEqual([le._ctx_that_fits(n) for n in (3792, 9000, 16384, 1100, 700, 600, 511, 0, None)],
+                         [3584, 8192, 16384, 1024, None, None, None, None, None])
+        failure = self._classify(vllm_kv_log())
+        step = next(s for s in failure.next_step if "--ctx" in s)
+        argv = shlex.split(step[step.index("`") + 1:step.rindex("`")])[1:]  # drop "b70"
+        parsed = cli.build_parser().parse_args(argv)
+        # `--ctx N` with N <= 512 means N thousand: the suggestion must come back as itself
+        self.assertEqual(cli.parse_ctx(parsed.ctx), failure.details["suggested_ctx"])
+        for tiny in ("is 600.", "is 511."):
+            with self.subTest(estimate=tiny):
+                small = self._classify(vllm_kv_log(value_error=KV_VALUE_ERROR.replace("is 3792.", tiny)))
+                self.assertEqual(small.code, "ctx_too_large")
+                self.assertNotIn("suggested_ctx", small.details)
+                self.assertFalse(any("--ctx" in s for s in small.next_step))
+
+    def test_no_dangling_step_without_a_command(self):
+        failure = le.classify_exit(1, vllm_kv_log(), model_id="", engine="vllm", free_gpus=[1], gpus=[0],
+                                   kv_options=("auto", "fp8"), kv="auto")
         self.assertEqual(failure.code, "ctx_too_large")
-        self.assertIn("at most 511 tokens fits", failure.message)
-        self.assertEqual(failure.details["ctx_max_fit"], 511)
-        self.assertNotIn("suggested_ctx", failure.details)
-        self.assertFalse(any("--ctx" in s for s in failure.next_step))
-        self.assertEqual(failure.next_step[0], "Or launch on GPU 1, which is free: "
-                         "`b70 launch inkling2-mini -e vllm --gpus 1 --port 8000`. GPU 0 drives the desktop, which "
-                         "leaves it less memory for the model.")
+        self.assertFalse(any(s.rstrip().endswith(": .") or "``" in s for s in failure.next_step), failure.next_step)
+
+    def test_a_kill_or_crash_signal_is_not_called_a_context_problem(self):
+        for exitcode in (-9, 137, -11, 139):
+            with self.subTest(exitcode=exitcode):
+                self.assertNotEqual(le.classify_exit(exitcode, vllm_kv_log(), model_id="inkling2-mini",
+                                                     engine="vllm").code, "ctx_too_large")
 
     def test_no_step_for_what_this_launch_does_not_have(self):
         log = vllm_kv_log()
@@ -1356,7 +1355,11 @@ class TestContextDoesNotFit(LauncherStateCase):
             "Read the full log: `b70 logs le-kv`."])
         self.assertEqual(entry["error_code"], "ctx_too_large")
         self.assertEqual(entry["log_tail"][-1], CORE_SUMMARY)
-        # the fake host: both cards free, neither drives the desktop
+        # from here on: both cards free, neither drives the desktop (stated, not read
+        # from the test host: B70_TEST_HOST=empty has no cards at all)
+        two_free = mock.patch.object(runtime, "preflight", return_value={"devices": [dict(idle), dict(idle)]})
+        two_free.start()
+        self.addCleanup(two_free.stop)
         failure = runtime.classify_stopped(self._stopped("le-kv-2"), 1)
         self.assertEqual(failure.next_step[1], f"Or launch on GPU 1, which is free: "
                          f"`b70 launch inkling2-mini -e vllm --gpus 1 --port {port}`.")

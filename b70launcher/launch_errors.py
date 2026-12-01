@@ -779,6 +779,9 @@ _OOM_RULES = (
     ("gpu", r"OUT_OF_DEVICE_MEMORY|CL_OUT_OF_DEVICE_MEMORY"),
     ("gpu", r"alloc_ptr failed"),
     ("gpu", r"Free memory on device .* is less than desired GPU memory utilization"),
+    # the weights and workspace already exceed the budget: the model does not fit,
+    # no context is the culprit (vLLM's own fix is a larger gpu_memory_utilization)
+    ("gpu", r"No available memory for the cache blocks"),
     ("system", r"OUT_OF_HOST_MEMORY|std::bad_alloc|MemoryError|Cannot allocate memory|"
                r"failed to allocate host"),
     ("gpu", r"failed to allocate \S* ?buffer of size"),
@@ -828,12 +831,11 @@ _KV_RULES = (
     ("fit", r"To serve at least one request with the model's max seq len \((?P<seq>\d+)\), "
             r"\((?P<needed>\d+(?:\.\d+)?) GiB KV cache is needed, which is larger than the "
             r"available KV cache memory \((?P<available>\d+(?:\.\d+)?) GiB\)\."),
-    # The same check one branch earlier: nothing at all is left for the KV
-    # cache, so no context and no KV dtype makes it fit.
-    ("none", r"No available memory for the cache blocks"),
 )
 _KV_FIT_RE = re.compile(r"estimated maximum model length is (?P<fit>\d+)\.")
-MIN_CTX = 512  # the build refuses a smaller context (builders/common.py)
+# never suggest less: `b70 launch --ctx N` reads 1..512 as thousands (cli.parse_ctx),
+# so a smaller value would relaunch far larger, and so little context is no fix
+MIN_SUGGEST_CTX = 1024
 _EIGHT_BIT_KV = ("fp8", "fp8_e4m3", "fp8_e5m2")
 _GPU_RUNTIME_RE = re.compile(r"could not select device driver|with capabilities: \[\[gpu\]\]|"
                              r"/dev/dri|level zero|ze_", re.I)
@@ -860,7 +862,7 @@ def _ctx_that_fits(fit):
     fit = int(fit or 0)
     step = 1024 if fit >= 8192 else 256 if fit >= 1024 else 128
     fit -= fit % step
-    return fit if fit >= MIN_CTX else None
+    return fit if fit >= MIN_SUGGEST_CTX else None
 
 
 def _context_does_not_fit(measured, model_id, engine, path, port, gpus, free_gpus, display_gpus,
@@ -870,8 +872,7 @@ def _context_does_not_fit(measured, model_id, engine, path, port, gpus, free_gpu
 
     ``measured`` is what the log line said — ``seq``, ``needed`` and
     ``available`` (GiB, as printed) and ``fit`` (vLLM's estimate of the largest
-    context that fits, 0 when it gave none) — or None when nothing at all was
-    left for the KV cache. ``gpus``: the cards the engine ran on;
+    context that fits, 0 when it gave none). ``gpus``: the cards the engine ran on;
     ``free_gpus``: the cards that are free now (None when nobody looked);
     ``display_gpus``: the cards that drive the desktop, which leave the engine
     less memory; ``kv_options`` and ``kv``: the recipe's KV cache dtypes and
@@ -884,38 +885,35 @@ def _context_does_not_fit(measured, model_id, engine, path, port, gpus, free_gpu
     desktop = sorted(set(gpus) & set(display_gpus or ()))
     steps, details = [], {}
 
-    if measured is not None:
-        seq, fit = int(measured["seq"]), int(measured["fit"])
-        details = {"ctx": seq, "kv_needed_gib": float(measured["needed"]),
-                   "kv_available_gib": float(measured["available"]), "ctx_max_fit": fit or None}
-        message = (f"The engine stopped{phase}: a {seq:,}-token context needs {measured['needed']} GiB "
-                   f"of KV cache, but only {measured['available']} GiB are left on the GPU")
-        if fit:
-            message += f". By vLLM's estimate, a context of at most {fit:,} tokens fits"
-        suggest = _ctx_that_fits(fit)
-        if suggest:
-            details["suggested_ctx"] = suggest
+    seq, fit = int(measured["seq"]), int(measured["fit"])
+    details = {"ctx": seq, "kv_needed_gib": float(measured["needed"]),
+               "kv_available_gib": float(measured["available"]), "ctx_max_fit": fit or None}
+    message = (f"The engine stopped{phase}: a {seq:,}-token context needs {measured['needed']} GiB "
+               f"of KV cache, but only {measured['available']} GiB are left on the GPU")
+    if fit:
+        message += f". By vLLM's estimate, a context of at most {fit:,} tokens fits"
+    suggest = _ctx_that_fits(fit)
+    if suggest:
+        details["suggested_ctx"] = suggest
+        if cmd(*pin, '--ctx', suggest, *port_flag):
             steps.append(f"Launch with a smaller context: {cmd(*pin, '--ctx', suggest, *port_flag)}.")
-    else:
-        message = (f"The engine stopped{phase}: after the model and its workspace, no GPU memory is "
-                   "left for the KV cache, so no context fits")
 
     # the same launch on as many free cards, none of them one that drives the desktop
     others = []
     if free_gpus is not None and len(gpus):
         others = [g for g in free_gpus if g not in gpus and g not in (display_gpus or ())][:len(gpus)]
-    if others and len(others) == len(gpus):
+    if others and len(others) == len(gpus) and cmd('--gpus', ','.join(map(str, others))):
         cards = f"GPU {others[0]}" if len(others) == 1 else "GPUs " + ",".join(map(str, others))
         note = (f" GPU {desktop[0]} drives the desktop, which leaves it less memory for the model."
                 if desktop else "")
         steps.append(f"Or launch on {cards}, which {'is' if len(others) == 1 else 'are'} free: "
                      f"{cmd('--gpus', ','.join(map(str, others)), *port_flag)}.{note}")
-    if measured is not None and "fp8" in kv_options and kv not in _EIGHT_BIT_KV:
+    if "fp8" in kv_options and kv not in _EIGHT_BIT_KV and cmd('--kv', 'fp8'):
         # only when the recipe offers it and this launch did not already use an 8-bit cache
         how = ("which halves the memory the context needs" if kv in ("", "auto", "bf16", "fp16", "f16")
                else "which needs less memory per token")
         steps.append(f"Or use an fp8 KV cache, {how}: {cmd(*pin, '--kv', 'fp8', *port_flag)}.")
-    if measured is None or not steps:
+    if not steps:
         steps += ["Free the card: `b70 status` shows what uses each GPU, and `b70 stop --all` stops "
                   "the engines this launcher started.",
                   "Or close the other programs that use the GPU."]
@@ -974,17 +972,15 @@ def classify_exit(exitcode, log_text, *, native=False, model_id="", engine="", c
                                "requirements, then check `docker info`.", logs])
             code, kind = "docker_error", "daemon"
 
-    if code is None:
+    if code is None and _signal_of(exitcode) is None:
         kind, match = _first(_KV_RULES, text)
         if match is not None:
             # vLLM's own check that one request of the model's max seq len fits
             # in the memory left for the KV cache: more exact than any OOM line
             code, cause = "ctx_too_large", _line_at(text, match.start())
-            measured = None
-            if kind == "fit":
-                found = _KV_FIT_RE.search(cause)
-                measured = {"seq": int(match["seq"]), "needed": match["needed"],
-                            "available": match["available"], "fit": int(found["fit"]) if found else 0}
+            found = _KV_FIT_RE.search(cause)
+            measured = {"seq": int(match["seq"]), "needed": match["needed"],
+                        "available": match["available"], "fit": int(found["fit"]) if found else 0}
             message, steps, details = _context_does_not_fit(
                 measured, model_id, engine, path, port, gpus, free_gpus, display_gpus,
                 kv_options, kv, phase)

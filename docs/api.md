@@ -120,8 +120,9 @@ summarises it). The cause is only named when the exit status
 or an exact log line shows it: `oom` (`memory` is `gpu`, `system` or `unknown`),
 `ctx_too_large` (vLLM's check that one request of the model's max seq len fits in the
 KV cache: `ctx`, `kv_needed_gib`, `kv_available_gib`, `ctx_max_fit` — vLLM's estimate,
-null when it gave none — and `suggested_ctx`, the estimate rounded down, absent when it
-is below the 512-token floor; the fix steps name `--ctx`, a free card and `--kv fp8` only
+null when it gave none — and `suggested_ctx`, the estimate rounded down, absent below
+1,024 tokens (`--ctx` reads 1–512 as thousands, and less is no fix); never claimed for a
+kill or crash signal; the fix steps name `--ctx`, a free card and `--kv fp8` only
 when they apply), `engine_killed` (signal 9), `engine_crash`, `bad_flag`, `file_missing`,
 `file_permission`, `gpu_unavailable`, `port_in_use`, `docker_error`,
 `docker_gpu_runtime`, `docker_permission`, `docker_daemon_down`. Anything else is
