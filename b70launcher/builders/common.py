@@ -24,6 +24,30 @@ class BuildError(Exception):
     """Reject the launch with a user-readable message."""
 
 
+def isolation(native, docker_sock, image):
+    """Where a launch runs and what it can touch on this PC, in plain words.
+
+    Containers isolate the user-space stack (Python, oneAPI, Level Zero);
+    nothing isolates the kernel or the GPU driver: every engine uses the
+    host's `xe` driver. The EXL3 route runs its own dockerd, which sudo
+    starts once and which adds a network bridge with a NAT rule."""
+    if native:
+        return {"where": "host",
+                "summary": "Runs directly on this PC",
+                "detail": f"Starts {image or 'the engine'} with your own installed Python packages and GPU runtime "
+                          "(oneAPI / Level Zero). No container separates it from your system."}
+    if docker_sock:
+        return {"where": "container",
+                "summary": "Runs in a container (separate Docker daemon)",
+                "detail": f"Image {image or 'pinned by the recipe'}. The first launch starts a second dockerd with sudo "
+                          "and adds the network bridge b70-exl3-br0 (172.31.77.1/24) with a NAT rule."}
+    return {"where": "container",
+            "summary": "Runs in a container",
+            "detail": f"Image {image or 'pinned by the recipe'}. Your system Python and libraries are not touched; "
+                      "the container gets only the selected GPU and read-only model files. "
+                      "The kernel and GPU driver are always the host's."}
+
+
 def rid_for(cfg):
     """Tracked-server key; sanitized — it is also used in log filenames and
     container labels. Single authority (runtime + labels share it)."""

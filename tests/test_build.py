@@ -681,3 +681,23 @@ class TestExl3Builder(LauncherStateCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestIsolation(LauncherStateCase):
+    """Every build says where the engine runs, in words a user can act on."""
+
+    def test_container_host_and_separate_daemon(self):
+        cases = (("qwen36-35b", "openvino", "container", "Runs in a container"),
+                 ("qwen38-27b", "exl3", "container", "Runs in a container (separate Docker daemon)"),
+                 ("caveling-2-mini", "vllm", "host", "Runs directly on this PC"))
+        for mid, engine, where, summary in cases:
+            with self.subTest(mid=mid):
+                plan = builders.build(cfg(model_id=mid, engine=engine, gpus=[0]))
+                self.assertNotIn("error", plan)
+                self.assertEqual((plan["isolation"]["where"], plan["isolation"]["summary"]), (where, summary))
+                self.assertEqual(plan["native"], where == "host")
+        exl3 = builders.build(cfg(model_id="qwen38-27b", engine="exl3", gpus=[0]))["isolation"]["detail"]
+        self.assertIn("sudo", exl3)
+        self.assertIn("b70-exl3-br0", exl3)
+        host = builders.build(cfg(model_id="caveling-2-mini", engine="vllm", gpus=[0]))["isolation"]["detail"]
+        self.assertIn("No container", host)

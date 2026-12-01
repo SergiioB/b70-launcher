@@ -160,7 +160,8 @@ def _launch(cfg):
         rid = runtime.launch(cfg, built)
     except ValueError as exc:
         return {'error': str(exc), 'id': built['rid']}, 409
-    return {'id': rid, 'status': 'starting', 'harness_line': harness.harness_line(cfg, built)}, 200
+    return {'id': rid, 'status': 'starting', 'harness_line': harness.harness_line(cfg, built),
+            'isolation': built.get('isolation')}, 200
 
 
 def _download(cfg):
