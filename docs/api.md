@@ -624,9 +624,10 @@ boundary. `false` for an unknown or already finished id.
 "No such container" is tolerated. Native processes: `SIGTERM` to the
 process group (or the adopted PID), `SIGKILL` after ~5 s; then the group gets up
 to 5 s (`runtime.STOP_GROUP_S`) to empty (a child such as `VLLM::EngineCore` can
-outlive its leader) and whatever is left is `SIGKILL`ed. A leader that already
-died on its own still has its group stopped the same way, as long as no new
-process holds its number. A command that fails
+outlive its leader) and whatever is left is `SIGKILL`ed. A leader this launcher
+spawned that already died on its own still has its group stopped the same way,
+as long as no new process holds its number (an engine adopted after a restart
+whose pid is gone is marked stopped; a child it left shows as a foreign process). A command that fails
 or times out is not the verdict: the container or process is looked at again
 (up to 10 s for a container still exiting), and only one that really still runs
 ends as `stop_failed`; one that is gone is `stopped`. The request therefore can

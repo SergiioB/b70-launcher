@@ -285,6 +285,22 @@ class TestStopTakesTheWholeGroup(NativeChildrenCase):
             time.sleep(.05)
         self.assertFalse(self._alive(child), "the dead leader's child outlived `b70 stop`")
 
+    def test_a_number_a_new_process_holds_is_never_signalled(self):
+        # re-check of #44: the leader is gone and its number is in use again
+        # (/proc/<pid> exists): nothing may be signalled
+        proc = mock.Mock(pid=424242)
+        proc.poll.return_value = 1
+        runtime.RUNNING[RID].update(pid=proc.pid, proc=proc, native=True)
+        real_exists = os.path.exists
+        with mock.patch.object(runtime, "persist_state"), \
+                mock.patch.object(runtime, "_pid_alive", return_value=True), \
+                mock.patch.object(runtime.os.path, "exists",
+                                  side_effect=lambda p: True if p == "/proc/424242" else real_exists(p)), \
+                mock.patch.object(runtime.os, "kill") as kill, \
+                mock.patch.object(runtime.os, "killpg") as killpg:
+            runtime.stop_server(RID)
+        self.assertEqual((kill.call_args_list, killpg.call_args_list), ([], []))
+
     def _start(self, script):
         proc = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE,
                                 text=True, start_new_session=True)
