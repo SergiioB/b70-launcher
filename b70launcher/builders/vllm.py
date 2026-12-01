@@ -408,6 +408,10 @@ def _is_inkling2_recipe(model, recipe):
     ident = f"{model.get('id', '')} {model.get('name', '')}".lower()
     if "inkling" in ident:
         return True
+    if (recipe.get("speculative") or {}).get("method") == "dspark":
+        return True
+    if any("inkling" in str(f).lower() for f in (recipe.get("fixed_flags") or ())):
+        return True
     return any(k.startswith("INK2_") for k in (recipe.get("env") or {}))
 
 
