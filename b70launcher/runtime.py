@@ -344,22 +344,62 @@ def _read_log(path, limit=launch_errors.LOG_READ_BYTES):
         return ""
 
 
-def _downloadable(entry):
+def _recipe_of(entry):
+    """The recipe an entry was launched with: the catalog's, or the template
+    a custom artifact's synthetic recipe was built from. {} when neither has it."""
+    engine = entry.get("engine") or ""
     model = catalog.find_model(entry.get("model_id") or "")
-    recipe = (model or {}).get("recipes", {}).get(entry.get("engine") or "") or {}
-    return bool((recipe.get("download") or {}).get("repo"))
+    recipe = (model or {}).get("recipes", {}).get(engine)
+    if not recipe and entry.get("model_id") == "__custom__":
+        from .builders import CUSTOM_TEMPLATES
+        recipe = CUSTOM_TEMPLATES.get(engine)
+    return recipe or {}
+
+
+def _downloadable(entry):
+    return bool((_recipe_of(entry).get("download") or {}).get("repo"))
+
+
+def _kv_used(entry, recipe):
+    """The KV cache dtype the launch used: the one asked for, else the recipe's
+    (as `builders.common.resolve_kv` settled it)."""
+    options = recipe.get("kv_options") or ()
+    return (entry.get("cfg") or {}).get("kv") or recipe.get("kv") or (options[0] if options else "")
+
+
+def _cards_now():
+    """``(free, display)``: the cards that are free right now and those that
+    drive the desktop, as the preflight sees them (None, () when it fails).
+    Same tests as the launch default and the builder's display-card warning."""
+    try:
+        devices = preflight().get("devices") or []
+    except Exception:
+        return None, ()
+    free = [i for i, d in enumerate(devices)
+            if d.get("b70") and d.get("accessible") and not d.get("busy")]
+    display = [i for i, d in enumerate(devices)
+               if d.get("is_display") or (d.get("desktop_vram_mib") or 0) >= hardware.DESKTOP_VRAM_BUSY_MIB]
+    return free, display
 
 
 def classify_stopped(entry, exitcode):
     """Why a live engine stopped, from its exit status and log (launch_errors).
     Only called for an entry that has no failure recorded yet."""
     cmd = entry.get("cmd") or ""
-    failure = launch_errors.classify_exit(
-        exitcode, _read_log(entry.get("log", "")), native=bool(entry.get("native")),
-        model_id=entry.get("model_id"), engine=entry.get("engine"), ctx=entry.get("ctx"),
-        port=entry.get("port"), downloadable=_downloadable(entry),
+    text = _read_log(entry.get("log", ""))
+    recipe = _recipe_of(entry)
+    launch = dict(
+        native=bool(entry.get("native")), model_id=entry.get("model_id"), engine=entry.get("engine"),
+        ctx=entry.get("ctx"), port=entry.get("port"), downloadable=_downloadable(entry),
         while_loading=entry.get("ready_at") is None, rid=entry.get("id") or "",
-        image=entry.get("image"), skip=len(cmd.encode()) + 1 if cmd else 0)
+        image=entry.get("image"), skip=len(cmd.encode()) + 1 if cmd else 0,
+        path=(entry.get("cfg") or {}).get("custom_path"), kv_options=tuple(recipe.get("kv_options") or ()),
+        kv=_kv_used(entry, recipe), gpus=entry.get("gpus") or ())
+    failure = launch_errors.classify_exit(exitcode, text, **launch)
+    if failure.code == "ctx_too_large":
+        # its fix steps name the cards, so look at them — only now that they matter
+        free, display = _cards_now()
+        failure = launch_errors.classify_exit(exitcode, text, free_gpus=free, display_gpus=display, **launch)
     with LOCK:
         if entry["status"] == "exited" and not entry.get("error_code"):
             entry.update(_failure_fields(failure, entry))

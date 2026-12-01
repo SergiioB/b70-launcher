@@ -259,7 +259,7 @@ card and a free card to use instead; the download command when the model is not
 on the computer. When several things are wrong every one is printed. An engine
 that stops while loading adds its last log lines and `b70 logs <id>`; the
 cause is named only when the exit status or an exact log line shows it
-(`oom`, `bad_flag`, `file_missing`, `engine_killed`, …), otherwise the block
+(`oom`, `ctx_too_large`, `bad_flag`, `file_missing`, `engine_killed`, …), otherwise the block
 says the launcher cannot tell why. `--json` carries the same fields
 (`error_code`, `error_title`, `error_next`, `log_tail`).
 

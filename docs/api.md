@@ -117,9 +117,17 @@ load), and `load_s` — recorded in `load-history.json` and turned into
 
 A session that stopped says why: `error` (one plain sentence), `error_code`,
 `error_title`, `error_next` (the fix steps), `exitcode` and `log_tail` (the last
-meaningful lines of its log, at most 8). The cause is only named when the exit status
+meaningful lines of its log, at most 8; when a process the engine started logged an
+error with a traceback — vLLM's `(EngineCore pid=…) ERROR` lines — the frame it was
+raised in, its exception line and the log's last line, because the parent only
+summarises it). The cause is only named when the exit status
 or an exact log line shows it: `oom` (`memory` is `gpu`, `system` or `unknown`),
-`engine_killed` (signal 9), `engine_crash`, `bad_flag`, `file_missing`,
+`ctx_too_large` (vLLM's check that one request of the model's max seq len fits in the
+KV cache: `ctx`, `kv_needed_gib`, `kv_available_gib`, `ctx_max_fit` — vLLM's estimate,
+null when it gave none — and `suggested_ctx`, the estimate rounded down, absent below
+1,024 tokens (`--ctx` reads 1–512 as thousands, and less is no fix); never claimed for a
+kill or crash signal; the fix steps name `--ctx`, a free card and `--kv fp8` only
+when they apply), `engine_killed` (signal 9), `engine_crash`, `bad_flag`, `file_missing`,
 `file_permission`, `gpu_unavailable`, `port_in_use`, `docker_error`,
 `docker_gpu_runtime`, `docker_permission`, `docker_daemon_down`. Anything else is
 `engine_exited` (`engine_stopped` once the engine had been serving) with the tail and

@@ -22,6 +22,7 @@ import http.server
 import io
 import json
 import os
+import shlex
 import signal
 import socket
 import subprocess
@@ -948,6 +949,442 @@ class TestEngineStopped(LauncherStateCase):
         self.assertTrue(any("exl3-stack.log" in s for s in other.next_step))
 
 
+# ============================================================ 5b. context that does not fit
+
+# The log of `b70 launch inkling2-mini -e vllm -g 0` on a 2× B70 desktop (v0.6.36,
+# vLLM on Python 3.14), as far as it matters here. The engine core process logs
+# its traceback — the root cause — and every line of that record carries the
+# process, level, time and source; the parent server prints its own traceback
+# 171 lines later, unprefixed, and ends on "See root cause above". CORE_TRACE
+# is the captured block, line for line; the paths are shortened.
+VLLM_CMD = ("/opt/vllm_venv/bin/python -m vllm.entrypoints.openai.api_server "
+            "--model /models/Inkling-2-Mini-native-ed40e7da --served-model-name inkling-2-mini "
+            "--max-model-len 90112 --kv-cache-dtype auto --gpu-memory-utilization 0.93 --port 8000")
+VENV = "/opt/vllm_venv/lib/python3.14/site-packages"
+CORE = "EngineCore pid=1663614"
+KV_VALUE_ERROR = ("ValueError: To serve at least one request with the model's max seq len (90112), "
+                  "(7.5 GiB KV cache is needed, which is larger than the available KV cache memory (4.07 GiB). "
+                  "Based on the available memory, the estimated maximum model length is 3792. "
+                  "Try increasing `gpu_memory_utilization` when initializing the engine (this flag also "
+                  "controls CPU memory reservation on the CPU backend, despite its name). "
+                  "Decreasing `max_model_len` also reduces what is needed. "
+                  "See https://docs.vllm.ai/en/latest/configuration/conserving_memory/ for more details.")
+CORE_SUMMARY = "RuntimeError: Engine core initialization failed. See root cause above. Failed core proc(s): {}"
+KV_NO_ESTIMATE = KV_VALUE_ERROR.replace(  # what vLLM prints when not even one token fits
+    "Based on the available memory, the estimated maximum model length is 3792. ", "")
+RAISED_IN = f'File "{VENV}/vllm/v1/core/kv_cache_planning.py", line 123, in _check_enough_kv_cache_memory'
+CORE_TRACE = [line.replace("%s", VENV) for line in [
+    'Traceback (most recent call last):',
+    '  File "%s/vllm/v1/engine/core.py", line 1748, in run_engine_core',
+    '    engine_core = EngineCoreProc(*args, engine_index=dp_rank, **kwargs)',
+    '  File "%s/vllm/tracing/otel.py", line 175, in sync_wrapper',
+    '    return func(*args, **kwargs)',
+    '  File "%s/vllm/v1/engine/core.py", line 1412, in __init__',
+    '    super().__init__(',
+    '    ~~~~~~~~~~~~~~~~^',
+    '        vllm_config,',
+    '        ^^^^^^^^^^^^',
+    '    ...<3 lines>...',
+    '        internal_dp_balancing,',
+    '        ^^^^^^^^^^^^^^^^^^^^^^',
+    '    )',
+    '    ^',
+    '  File "%s/vllm/v1/engine/core.py", line 179, in __init__',
+    '    kv_cache_config = self._initialize_kv_caches(vllm_config)',
+    '  File "%s/vllm/tracing/otel.py", line 175, in sync_wrapper',
+    '    return func(*args, **kwargs)',
+    '  File "%s/vllm/v1/engine/core.py", line 344, in _initialize_kv_caches',
+    '    kv_cache_configs = get_kv_cache_configs(',
+    '        vllm_config, layer_configs, available_gpu_memory, global_kv_cache_groups',
+    '    )',
+    '  File "%s/vllm/v1/core/kv_cache_planning.py", line 1548, in get_kv_cache_configs',
+    '    _check_enough_kv_cache_memory(',
+    '    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^',
+    '        avail_mem,',
+    '        ^^^^^^^^^^',
+    '    ...<3 lines>...',
+    '        _more_kv_cache_memory_hint(vllm_config),',
+    '        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^',
+    '    )',
+    '    ^',
+    '  File "%s/vllm/v1/core/kv_cache_planning.py", line 123, in _check_enough_kv_cache_memory',
+    '    raise ValueError(',
+    '    ...<7 lines>...',
+    '    )',
+]]
+
+
+def record(who, body, level="ERROR", stamp="12-01 20:28:43", source="core.py:1777"):
+    """A line of a logged record: vLLM repeats the prefix on every line of it."""
+    return f"({who}) {level} {stamp} [{source}] {body}"
+
+
+def _frames(*pairs):
+    """The `File` and source lines of (path, line, function, source) frames."""
+    return [line for path, number, function, source in pairs
+            for line in (f'  File "{path}", line {number}, in {function}', f"    {source}")]
+
+
+def _async_stack(count):
+    """What the server's own stack is mostly made of. None of it says why."""
+    sites = (("asyncio/events.py", "send", "self._context.run(self._callback, *self._args)"),
+             ("uvloop/loop.pyx", "_run", "self._context.run(cb, args)"),
+             ("asyncio/tasks.py", "__step", "result = coro.send(None)"),
+             ("uvloop/__init__.py", "run_forever", "handle._run()"))
+    return [(f"/usr/lib/python3.14/{sites[n % 4][0]}", 200 + 7 * n, sites[n % 4][1], sites[n % 4][2])
+            for n in range(count)]
+
+
+def vllm_kv_log(value_error=KV_VALUE_ERROR, summary=CORE_SUMMARY):
+    """That log: the root cause 171 lines above the last one."""
+    parent = ["Traceback (most recent call last):", *_frames(
+        *_async_stack(80),
+        (f"{VENV}/vllm/entrypoints/openai/api_server.py", 1375, "run_server_worker",
+         "async_engine = build_async_engine_list(args)"),
+        (f"{VENV}/vllm/v1/engine/async_llm.py", 206, "__init__", "self.engine_core = self._create_engine_core()"),
+        (f"{VENV}/vllm/v1/engine/utils.py", 1503, "_setup_core_engines", "raise RuntimeError("))]
+    lines = [VLLM_CMD]
+    lines += [f"(APIServer pid=1663500) INFO 12-01 20:27:49 [api_server.py:98] args: Namespace(option_{i}={i})"
+              for i in range(44)]
+    lines += [f"({CORE}) INFO 12-01 20:28:41 [gpu_model_runner.py:990] Loading weights … shard {i}"
+              for i in range(26)]
+    lines += [f"({CORE}) INFO 12-01 20:28:43 [gpu_model_runner.py:2311] model weights took 17.1 GiB",
+              f"({CORE}) INFO 12-01 20:28:43 [gpu_model_runner.py:2331] Available KV cache memory: 4.07 GiB",
+              f"({CORE}) INFO 12-01 20:28:43 [core.py:1470] # GPU blocks: 0, # CPU blocks: 0"]
+    lines += [record(CORE, "EngineCore failed to start."), *(record(CORE, body) for body in CORE_TRACE),
+              record(CORE, value_error), *parent, summary]
+    return "\n".join(lines) + "\n"
+
+
+class TestContextDoesNotFit(LauncherStateCase):
+    """vLLM's own check that one request fits in the memory left for the KV
+    cache is an exact line: it names the cause, its numbers and the fixes, and
+    the lines shown start at it, not at the parent's summary."""
+
+    def _classify(self, log, **kw):
+        # the launcher skips the command it wrote first; a log without it is read whole
+        args = dict(model_id="inkling2-mini", engine="vllm", ctx=90112, port=8000,
+                    rid="inkling2-mini-vllm-8000", skip=len(VLLM_CMD) + 1 if log.startswith(VLLM_CMD) else 0,
+                    gpus=(0,), free_gpus=[1], display_gpus=(0,), kv_options=("auto", "fp8"), kv="auto")
+        args.update(kw)
+        return le.classify_exit(1, log, **args)
+
+    def test_the_real_log_names_the_numbers_and_three_ways_out(self):
+        log = vllm_kv_log()
+        lines = log.splitlines()
+        cause = next(i for i, line in enumerate(lines) if line.endswith(KV_VALUE_ERROR))
+        self.assertGreater(len(lines) - cause - 1, 150)  # the parent says it 150+ lines later
+        failure = self._classify(log)
+        self.assertEqual((failure.code, failure.title),
+                         ("ctx_too_large", "The context does not fit in the GPU memory"))
+        self.assertEqual(failure.message, "The engine stopped while loading: a 90,112-token context needs 7.5 GiB of "
+                         "KV cache, but only 4.07 GiB are left on the GPU. By vLLM's estimate, a context of at most "
+                         "3,792 tokens fits.")
+        self.assertEqual(failure.next_step, [
+            "Launch with a smaller context: `b70 launch inkling2-mini -e vllm --gpus 0 --ctx 3584 --port 8000`.",
+            "Or launch on GPU 1, which is free: `b70 launch inkling2-mini -e vllm --gpus 1 --port 8000`. "
+            "GPU 0 drives the desktop, which leaves it less memory for the model.",
+            "Or use an fp8 KV cache, which halves the memory the context needs: "
+            "`b70 launch inkling2-mini -e vllm --gpus 0 --kv fp8 --port 8000`.",
+            "Read the full log: `b70 logs inkling2-mini-vllm-8000`."])
+        self.assertEqual({k: failure.details[k] for k in ("ctx", "kv_needed_gib", "kv_available_gib", "ctx_max_fit",
+                                                          "suggested_ctx", "exitcode", "cause")},
+                         {"ctx": 90112, "kv_needed_gib": 7.5, "kv_available_gib": 4.07, "ctx_max_fit": 3792,
+                          "suggested_ctx": 3584, "exitcode": 1,
+                          "cause": record(CORE, KV_VALUE_ERROR)})
+        self.assertEqual(failure.as_dict()["error_next"], failure.next_step)  # what the CLI and the app render
+
+    def test_only_the_measured_first_sentence_is_matched(self):
+        # v0.27 … v0.33 (the container image pins v0.31.0) worded the advice differently
+        # and printed both numbers with one digit
+        older = ("ValueError: To serve at least one request with the model's max seq len (65536), "
+                 "(9.0 GiB KV cache is needed, which is larger than the available KV cache memory (3.5 GiB). "
+                 "Based on the available memory, the estimated maximum model length is 24576. "
+                 "Try increasing `gpu_memory_utilization` (which also controls CPU memory on the CPU backend) "
+                 "or decreasing `max_model_len` when initializing the engine. "
+                 "See https://docs.vllm.ai/en/latest/configuration/conserving_memory/ for more details.")
+        failure = self._classify(vllm_kv_log(value_error=older))
+        self.assertEqual(failure.code, "ctx_too_large")
+        self.assertEqual(failure.message, "The engine stopped while loading: a 65,536-token context needs 9.0 GiB of "
+                         "KV cache, but only 3.5 GiB are left on the GPU. By vLLM's estimate, a context of at most "
+                         "24,576 tokens fits.")
+        self.assertIn("--gpus 0 --ctx 24576 --port 8000", failure.next_step[0])
+        # vLLM leaves the estimate out when not even one token fits: still the cause, no context to suggest
+        failure = self._classify(vllm_kv_log(value_error=KV_NO_ESTIMATE))
+        self.assertEqual(failure.code, "ctx_too_large")
+        self.assertEqual(failure.message, "The engine stopped while loading: a 90,112-token context needs 7.5 GiB of "
+                         "KV cache, but only 4.07 GiB are left on the GPU.")
+        self.assertIsNone(failure.details["ctx_max_fit"])
+        self.assertNotIn("suggested_ctx", failure.details)
+        self.assertEqual([s.split(":")[0] for s in failure.next_step],
+                         ["Or launch on GPU 1, which is free",
+                          "Or use an fp8 KV cache, which halves the memory the context needs", "Read the full log"])
+        # a line that only resembles it is not it
+        for line in ("ValueError: To serve at least one request with the model's max seq len (90112).",
+                     "(EngineCore pid=1663614) INFO 12-01 20:28:43 [core.py:1470] To serve at least one request with "
+                     "the model's max seq len (90112), (7.5 GiB KV cache is needed",
+                     "ValueError: To serve at least one request with the model's max seq len (90112), "
+                     "(7.5 MiB KV cache is needed, which is larger than the available KV cache memory (4070 MiB)."):
+            with self.subTest(line=line):
+                self.assertEqual(self._classify("INFO loading\n" + line + "\n").code, "engine_exited")
+
+    def test_nothing_left_for_the_cache_blocks_is_the_model_not_fitting(self):
+        """vLLM raises this when weights and workspace already exceed the budget:
+        no context is the culprit, so it stays an out-of-memory cause (as on main)."""
+        line = ("ValueError: No available memory for the cache blocks. Try increasing `gpu_memory_utilization` when "
+                "initializing the engine (this flag also controls CPU memory reservation on the CPU backend, despite "
+                "its name). See https://docs.vllm.ai/en/latest/configuration/conserving_memory/ for more details.")
+        failure = self._classify("INFO loading\n" + line + "\n")
+        self.assertEqual(failure.code, "oom")
+        self.assertIn("could not get enough GPU memory", failure.message)
+
+    def test_the_smaller_context_follows_the_estimate_and_parses_back_to_itself(self):
+        self.assertEqual([le._ctx_that_fits(n) for n in (3792, 9000, 16384, 1100, 700, 600, 511, 0, None)],
+                         [3584, 8192, 16384, 1024, None, None, None, None, None])
+        failure = self._classify(vllm_kv_log())
+        step = next(s for s in failure.next_step if "--ctx" in s)
+        argv = shlex.split(step[step.index("`") + 1:step.rindex("`")])[1:]  # drop "b70"
+        parsed = cli.build_parser().parse_args(argv)
+        # `--ctx N` with N <= 512 means N thousand: the suggestion must come back as itself
+        self.assertEqual(cli.parse_ctx(parsed.ctx), failure.details["suggested_ctx"])
+        for tiny in ("is 600.", "is 511."):
+            with self.subTest(estimate=tiny):
+                small = self._classify(vllm_kv_log(value_error=KV_VALUE_ERROR.replace("is 3792.", tiny)))
+                self.assertEqual(small.code, "ctx_too_large")
+                self.assertNotIn("suggested_ctx", small.details)
+                self.assertFalse(any("--ctx" in s for s in small.next_step))
+
+    def test_no_dangling_step_without_a_command(self):
+        failure = le.classify_exit(1, vllm_kv_log(), model_id="", engine="vllm", free_gpus=[1], gpus=[0],
+                                   kv_options=("auto", "fp8"), kv="auto")
+        self.assertEqual(failure.code, "ctx_too_large")
+        self.assertFalse(any(s.rstrip().endswith(": .") or "``" in s for s in failure.next_step), failure.next_step)
+
+    def test_a_kill_or_crash_signal_is_not_called_a_context_problem(self):
+        for exitcode in (-9, 137, -11, 139):
+            with self.subTest(exitcode=exitcode):
+                self.assertNotEqual(le.classify_exit(exitcode, vllm_kv_log(), model_id="inkling2-mini",
+                                                     engine="vllm").code, "ctx_too_large")
+
+    def test_no_step_for_what_this_launch_does_not_have(self):
+        log = vllm_kv_log()
+
+        def has(failure, text):
+            return any(text in s for s in failure.next_step)
+        self.assertFalse(has(self._classify(log, free_gpus=[]), "which is free"))              # no other card
+        self.assertFalse(has(self._classify(log, free_gpus=None), "which is free"))            # not looked
+        self.assertFalse(has(self._classify(log, gpus=(), free_gpus=[0, 1]), "which is free"))  # which card failed: unknown
+        self.assertFalse(has(self._classify(log, gpus=(), free_gpus=[0, 1]), "--gpus"))        # so nothing to pin either
+        # the only free card drives the desktop: worse than this one, not a way out
+        other = self._classify(log, gpus=(1,), free_gpus=[0], display_gpus=(0,))
+        self.assertFalse(has(other, "which is free"))
+        self.assertFalse(has(other, "drives the desktop"))
+        # one free card is not two
+        self.assertFalse(has(self._classify(log, gpus=(0, 1), free_gpus=[2], display_gpus=(0,)), "which is free"))
+        two = self._classify(log, gpus=(0, 1), free_gpus=[2, 3], display_gpus=(0,))
+        self.assertEqual(two.next_step[:2], [
+            "Launch with a smaller context: `b70 launch inkling2-mini -e vllm --gpus 0,1 --ctx 3584 --port 8000`.",
+            "Or launch on GPUs 2,3, which are free: `b70 launch inkling2-mini -e vllm --gpus 2,3 --port 8000`. "
+            "GPU 0 drives the desktop, which leaves it less memory for the model."])
+        for options, kv in (((), "auto"), (("fp8",), "fp8"), (("auto", "fp8"), "fp8_e5m2")):  # not offered, or already it
+            with self.subTest(options=options, kv=kv):
+                self.assertFalse(has(self._classify(log, kv_options=options, kv=kv), "fp8 KV cache"))
+        self.assertEqual(self._classify(log, kv="int8").next_step[2], "Or use an fp8 KV cache, which needs less "
+                         "memory per token: `b70 launch inkling2-mini -e vllm --gpus 0 --kv fp8 --port 8000`.")
+
+    def test_a_custom_artifact_is_launched_again_by_its_path(self):
+        path = "/home/al/my models/inkling-2-mini"
+        failure = self._classify(vllm_kv_log(), model_id="__custom__", path=path)
+        self.assertEqual(failure.next_step[:3], [
+            f"Launch with a smaller context: `b70 launch '{path}' -e vllm --gpus 0 --ctx 3584 --port 8000`.",
+            f"Or launch on GPU 1, which is free: `b70 launch '{path}' -e vllm --gpus 1 --port 8000`. GPU 0 drives "
+            "the desktop, which leaves it less memory for the model.",
+            "Or use an fp8 KV cache, which halves the memory the context needs: "
+            f"`b70 launch '{path}' -e vllm --gpus 0 --kv fp8 --port 8000`."])
+        self.assertNotIn("__custom__", " ".join(failure.next_step))
+
+    def test_unrelated_logs_still_cannot_tell_why(self):
+        # memory and the KV cache on INFO lines are not a failed check
+        noise = "\n".join([
+            "(EngineCore pid=1663614) INFO 12-01 20:28:43 [gpu_model_runner.py:2331] Available KV cache memory: 24.3 GiB",
+            "(EngineCore pid=1663614) INFO 12-01 20:28:43 [gpu_model_runner.py:2336] GPU KV cache size: 1,564,672 tokens",
+            "(EngineCore pid=1663614) INFO 12-01 20:28:43 [core.py:1470] Maximum concurrency for 90,112 tokens per "
+            "request: 17.36x",
+            "INFO 12-01 20:28:44 [config.py:612] Default max_num_batched_tokens (2048) is larger than the available "
+            "KV cache memory",
+            "loading model weights into GPU memory",
+        ])
+        for end in ("ValueError: max_model_len (524288) is larger than the maximum supported by the model (262144)",
+                    "RuntimeError: Worker failed with error 'boom', please check the stack trace above for the root cause",
+                    "AssertionError: Torch not compiled with XPU support",
+                    ""):
+            with self.subTest(end=end):
+                failure = self._classify(noise + "\n" + end)
+                self.assertEqual(failure.code, "engine_exited")
+                self.assertIn("cannot tell why from its log", failure.message)
+                self.assertNotIn("--ctx", " ".join(failure.next_step))
+        # the control: the real line in the same log is the cause
+        self.assertEqual(self._classify(noise + "\n" + KV_VALUE_ERROR + "\n").code, "ctx_too_large")
+        # and a plain OOM line is still an OOM
+        self.assertEqual(self._classify("RuntimeError: [GPU] out of memory: allocating 4.1 GiB for weights\n").code,
+                         "oom")
+
+    # ---- the lines shown
+
+    def test_the_lines_shown_start_at_the_root_cause_not_the_parents_summary(self):
+        log = vllm_kv_log()
+        who = f"({CORE}) "
+        shown = [who + RAISED_IN, who + "raise ValueError(", (who + KV_VALUE_ERROR)[:le.LOG_TAIL_WIDTH], CORE_SUMMARY]
+        self.assertLessEqual(len(shown), le.LOG_TAIL_LINES)
+        self.assertEqual(self._classify(log).details["log_tail"], shown)
+        # the excerpt is the log's own doing, whatever the cause was named
+        self.assertEqual(le.log_tail(log, skip=len(VLLM_CMD) + 1), shown)
+        self.assertEqual(le.log_tail(log, skip=len(VLLM_CMD) + 1, cause=self._classify(log).details["cause"]), shown)
+        self.assertEqual(le.log_tail(log, limit=le.LOG_TAIL_LINES + 4), shown)  # a longer limit shows nothing more
+        # a shorter one drops the frame, never the exception or the last line
+        self.assertEqual(le.log_tail(log, limit=3), [shown[1], shown[2], CORE_SUMMARY][-3:])
+        self.assertEqual(le.log_tail(log, limit=2), [shown[2], CORE_SUMMARY])
+        self.assertEqual(le.log_tail(log, limit=1), [shown[2]])
+        # none of the parent's frames, the marks under a frame or the elided-lines note
+        for line in shown:
+            self.assertNotIn("handle._run()", line)
+            self.assertNotIn("...<", line)
+            self.assertNotIn("^^^", line)
+        self.assertNotIn(VLLM_CMD, " ".join(shown))
+
+    def test_any_child_traceback_is_where_the_shown_lines_start(self):
+        worker = "Worker_TP0 pid=1701"
+        other = "Worker_TP1 pid=1702"
+        trace = ["Traceback (most recent call last):", *_frames(
+            (f"{VENV}/vllm/v1/worker/gpu_worker.py", 71, "init_worker", "self.worker.load_model()"),
+            (f"{VENV}/vllm/platforms/xpu.py", 55, "import_xpu", "import torch_xla.core.xla_model as xm"))]
+        unknown = ("RuntimeError: Driver does not support the requested compute-runtime version "
+                   "(found 1.3.28719, need 1.13)")
+        parent_end = ("RuntimeError: Worker failed with error 'RuntimeError: Driver does not support …', please "
+                      "check the stack trace above for the root cause")
+        # the other worker logs in the middle of this one's record
+        failing = "\n".join([
+            record(worker, "WorkerProc failed to start.", source="worker_base.py:428"),
+            *(record(worker, line, source="worker_base.py:428") for line in trace[:3]),
+            record(other, "synchronising", level="INFO", source="worker_base.py:200"),
+            *(record(worker, line, source="worker_base.py:428") for line in trace[3:]),
+            record(worker, unknown, source="worker_base.py:428"),
+            *_frames(*_async_stack(12)), parent_end, ""])
+        shown = [f"({worker}) " + f'File "{VENV}/vllm/platforms/xpu.py", line 55, in import_xpu',
+                 f"({worker}) " + "import torch_xla.core.xla_model as xm", f"({worker}) " + unknown, parent_end]
+        failure = le.classify_exit(1, failing, rid="r")
+        # not a cause known here: still "cannot tell why", but the lines are the worker's
+        self.assertEqual(failure.code, "engine_exited")
+        self.assertIn("cannot tell why", failure.message)
+        self.assertEqual(failure.details["log_tail"], shown)
+        self.assertEqual(le.log_tail(failing, limit=1), [shown[2]])  # the exception line outlives a short limit
+        self.assertEqual(le.log_tail(failing, limit=3), shown[1:])  # then the frame goes, not the last line
+        # a child that only printed its traceback (Python's own, no level): the same one
+        bare = "\n".join([record(worker, "WorkerProc failed to start.", source="worker_base.py:428"),
+                          *(f"({worker}) {line}" for line in trace), f"({worker}) {unknown}", parent_end])
+        self.assertEqual(le.log_tail(bare), shown)
+        # chained exceptions: the one that was raised last
+        chained = [*trace[:1], '  File "/usr/lib/python3.14/json/decoder.py", line 355, in raw_decode',
+                   "    obj, end = self.scan_once(s, idx)", "JSONDecodeError: Expecting value: line 1 column 1 (char 0)",
+                   "", "During handling of the above exception, another exception occurred:", "",
+                   "Traceback (most recent call last):", '  File "/opt/x/model_loader.py", line 88, in load_weights',
+                   "    config = json.loads(text)", "ValueError: model config is not JSON"]
+        log = "\n".join(record(worker, line, source="worker_base.py:428") for line in chained)
+        self.assertEqual(le.log_tail(log), [
+            f'({worker}) File "/opt/x/model_loader.py", line 88, in load_weights', f"({worker}) config = json.loads(text)",
+            f"({worker}) ValueError: model config is not JSON"])
+        # one process failed after the other: the last traceback, then the log's last line
+        later = log + "\n" + "\n".join(
+            [record(CORE, "EngineCore failed to start.", source="core.py:1777"),
+             *(record(CORE, line) for line in ("Traceback (most recent call last):", *_frames(
+                 (f"{VENV}/vllm/v1/engine/utils.py", 1503, "_setup_core_engines", "raise RuntimeError(")),
+                 CORE_SUMMARY)), "(APIServer pid=1663500) INFO 12-01 20:28:44 [api_server.py:98] shutting down"])
+        self.assertEqual(le.log_tail(later), [
+            f'({CORE}) File "{VENV}/vllm/v1/engine/utils.py", line 1503, in _setup_core_engines',
+            f"({CORE}) raise RuntimeError(", f"({CORE}) {CORE_SUMMARY}",
+            "(APIServer pid=1663500) INFO 12-01 20:28:44 [api_server.py:98] shutting down"])
+
+    def test_without_a_child_that_logged_an_error_the_excerpt_is_the_tail(self):
+        # the same record is a root cause from a child process and nothing special from the server
+        body = ["Traceback (most recent call last):", *_frames(("/x/api.py", 1, "run", "boom()")), "ValueError: boom"]
+        child = "\n".join([*(record(CORE, line) for line in body), "INFO z"])
+        self.assertEqual(le.log_tail(child), [f'({CORE}) File "/x/api.py", line 1, in run', f"({CORE}) boom()",
+                                              f"({CORE}) ValueError: boom", "INFO z"])
+        server = "\n".join([*(record("APIServer pid=1663500", line, source="api_server.py:98") for line in body),
+                            "INFO z"])
+        self.assertEqual(le.log_tail(server), server.splitlines())
+        api = "(APIServer pid=1663500) ERROR 12-01 20:28:44 [api_server.py:98] "
+        parent = "\n".join(["INFO a", api + "Traceback (most recent call last):", api + '  File "/x/api.py", line 1, in run',
+                            api + "ValueError: boom", "INFO z"])
+        self.assertEqual(le.log_tail(parent), parent.splitlines())  # the server is the parent: nothing to anchor on
+        # a child's traceback with no error line anywhere is not where anything started
+        quiet = "\n".join(["INFO a", f"({CORE}) INFO 12-01 20:28:43 [core.py:1] Traceback (most recent call last):",
+                           f"({CORE}) INFO 12-01 20:28:43 [core.py:1] ValueError: x", "INFO z"])
+        self.assertEqual(le.log_tail(quiet), quiet.splitlines())
+        # an error line with no traceback under it is not where anything started
+        plain = "INFO a\n" + record(CORE, "boom") + "\nINFO c\nINFO d\n"
+        self.assertEqual(le.log_tail(plain), ["INFO a", record(CORE, "boom"), "INFO c", "INFO d"])
+
+    # ---- what a stopped launch is told
+
+    def _stopped(self, rid, **entry_kw):
+        entry = _entry(rid, "exited", self.port, native=True, model_id="inkling2-mini", engine="vllm",
+                       kind="vllm-native", ctx=90112, gpus=[0], cmd=VLLM_CMD, cfg={}, exitcode=1)
+        entry.update(entry_kw)
+        entry["log"] = str(TMP / f"{rid}.log")
+        with open(entry["log"], "w") as stream:
+            stream.write(vllm_kv_log())
+        runtime.RUNNING[rid] = entry
+        self.addCleanup(runtime.RUNNING.pop, rid, None)
+        return entry
+
+    def test_a_stopped_launch_is_told_what_its_cards_and_its_recipe_allow(self):
+        self.port = port = support_env.free_port()
+        entry = self._stopped("le-kv")
+        desktop = {"b70": True, "accessible": True, "busy": True, "is_display": True, "desktop_vram_mib": 5213.0}
+        idle = {"b70": True, "accessible": True, "busy": False, "is_display": False, "desktop_vram_mib": 0.0}
+        with mock.patch.object(runtime, "preflight", return_value={"devices": [desktop, idle]}):
+            failure = runtime.classify_stopped(entry, 1)
+        self.assertEqual(failure.code, "ctx_too_large")
+        self.assertEqual(failure.next_step, [
+            f"Launch with a smaller context: `b70 launch inkling2-mini -e vllm --gpus 0 --ctx 3584 --port {port}`.",
+            f"Or launch on GPU 1, which is free: `b70 launch inkling2-mini -e vllm --gpus 1 --port {port}`. "
+            "GPU 0 drives the desktop, which leaves it less memory for the model.",
+            "Or use an fp8 KV cache, which halves the memory the context needs: "
+            f"`b70 launch inkling2-mini -e vllm --gpus 0 --kv fp8 --port {port}`.",  # the recipe offers it
+            "Read the full log: `b70 logs le-kv`."])
+        self.assertEqual(entry["error_code"], "ctx_too_large")
+        self.assertEqual(entry["log_tail"][-1], CORE_SUMMARY)
+        # from here on: both cards free, neither drives the desktop (stated, not read
+        # from the test host: B70_TEST_HOST=empty has no cards at all)
+        two_free = mock.patch.object(runtime, "preflight", return_value={"devices": [dict(idle), dict(idle)]})
+        two_free.start()
+        self.addCleanup(two_free.stop)
+        failure = runtime.classify_stopped(self._stopped("le-kv-2"), 1)
+        self.assertEqual(failure.next_step[1], f"Or launch on GPU 1, which is free: "
+                         f"`b70 launch inkling2-mini -e vllm --gpus 1 --port {port}`.")
+        # the preflight failing costs the card step and nothing else
+        with mock.patch.object(runtime, "preflight", side_effect=OSError("no /sys")):
+            failure = runtime.classify_stopped(self._stopped("le-kv-3"), 1)
+        self.assertEqual(failure.code, "ctx_too_large")
+        self.assertEqual([s.split(":")[0] for s in failure.next_step],
+                         ["Launch with a smaller context", "Or use an fp8 KV cache, which halves the memory the "
+                                                          "context needs", "Read the full log"])
+        # `--kv fp8` was this launch's own setting: not offered again
+        failure = runtime.classify_stopped(self._stopped("le-kv-4", cfg={"kv": "fp8"}), 1)
+        self.assertEqual(failure.code, "ctx_too_large")
+        self.assertFalse(any("--kv" in s for s in failure.next_step))
+        # a custom artifact is named by its path; its template's KV cache is fp8 already
+        path = "/home/al/my models/inkling-2-mini"
+        entry = self._stopped("le-kv-5", model_id="__custom__", kind="vllm", cfg={"custom_path": path})
+        failure = runtime.classify_stopped(entry, 1)
+        self.assertEqual(failure.code, "ctx_too_large")
+        self.assertEqual(failure.next_step, [
+            f"Launch with a smaller context: `b70 launch '{path}' -e vllm --gpus 0 --ctx 3584 --port {port}`.",
+            f"Or launch on GPU 1, which is free: `b70 launch '{path}' -e vllm --gpus 1 --port {port}`.",
+            "Read the full log: `b70 logs le-kv-5`."])
+
+
 # ============================================================ 6. load timeout
 
 class TestLoadTimeout(LauncherStateCase):
@@ -1030,6 +1467,8 @@ class FakeClient:
 
     def post(self, path, obj=None, timeout=None):
         self.posts.append((path, obj))
+        if path != "/api/launch":  # the dry-run /api/build before a launch must not take the launch's answer
+            return {}
         if self.refuse:
             error = cli.CliError(self.refuse["error"])
             error.body = self.refuse
@@ -1037,8 +1476,8 @@ class FakeClient:
         return self.bodies.pop(0) if self.bodies else {"id": "qwen36-35b-llamacpp-8000", "status": "starting"}
 
 
-def _args(*extra):
-    return cli.build_parser().parse_args(["launch", "qwen36-35b", "-e", "llamacpp", "--port", "8000", *extra])
+def _args(*extra, model=("qwen36-35b", "-e", "llamacpp")):
+    return cli.build_parser().parse_args(["launch", *model, "--port", "8000", *extra])
 
 
 def _global(**kw):
@@ -1047,13 +1486,16 @@ def _global(**kw):
     return argparse.Namespace(**base)
 
 
+VLLM_ARGS = ("inkling2-mini", "-e", "vllm")
+
+
 class TestCliRendersFailures(LauncherStateCase):
-    def _run(self, client, *extra, json_mode=False):
+    def _run(self, client, *extra, json_mode=False, model=("qwen36-35b", "-e", "llamacpp")):
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.object(cli, "daemon_client", return_value=client), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
                 mock.patch.object(cli, "_JSON", json_mode):
-            rc = cli.cmd_launch(_global(json=json_mode), _args(*extra))
+            rc = cli.cmd_launch(_global(json=json_mode), _args(*extra, model=model))
         return rc, out.getvalue(), err.getvalue()
 
     def test_refused_launch_prints_title_message_and_steps(self):
@@ -1098,6 +1540,32 @@ class TestCliRendersFailures(LauncherStateCase):
         self.assertEqual((doc["ok"], doc["error_code"], doc["id"]), (False, "oom", "qwen36-35b-llamacpp-8000"))
         self.assertIn("RuntimeError: [GPU] out of memory: allocating 4 GiB", doc["log_tail"])
         self.assertNotIn("code", doc)  # `code` stays the numeric exit code elsewhere; the cause is error_code
+
+    def test_a_context_that_does_not_fit_prints_its_fixes_and_the_root_cause(self):
+        failure = le.classify_exit(1, vllm_kv_log(), model_id="inkling2-mini", engine="vllm", ctx=90112, port=8000,
+                                   rid="inkling2-mini-vllm-8000", skip=len(VLLM_CMD) + 1, gpus=(0,), free_gpus=[1],
+                                   display_gpus=(0,), kv_options=("auto", "fp8"))
+        entry = {"id": "inkling2-mini-vllm-8000", "status": "exited", "exitcode": 1, **failure.as_dict()}
+        def daemon():
+            return FakeClient([entry], bodies=[{"id": entry["id"], "status": "starting"}])
+        rc, _out, err = self._run(daemon(), "--no-test", model=VLLM_ARGS)
+        self.assertEqual(rc, 1)
+        self.assertIn("✗ The context does not fit in the GPU memory", err)
+        self.assertIn("    " + failure.message, err)
+        for step in failure.next_step:
+            self.assertIn("→ " + step, err)
+        self.assertIn("→ Launch with a smaller context: `b70 launch inkling2-mini -e vllm --gpus 0 --ctx 3584 "
+                      "--port 8000`.", err)
+        self.assertIn("── last log lines ──", err)
+        self.assertIn(f"  ({CORE}) " + KV_VALUE_ERROR[:le.LOG_TAIL_WIDTH - len(CORE) - 4], err)  # the root cause, not the parent's frames
+        self.assertIn("  " + CORE_SUMMARY, err)
+        self.assertNotIn("handle._run()", err)
+        rc, out, _err = self._run(daemon(), "--no-test", "--json", json_mode=True, model=VLLM_ARGS)
+        doc = json.loads(out)
+        self.assertEqual((rc, doc["error_code"], doc["error_title"], doc["error"]), (
+            1, "ctx_too_large", "The context does not fit in the GPU memory", failure.message))
+        self.assertEqual(doc["error_next"], failure.next_step)
+        self.assertEqual(doc["log_tail"], failure.details["log_tail"])
 
     def test_timeout_says_how_long_how_long_usually_and_what_to_do(self):
         entry = {"id": "qwen36-35b-llamacpp-8000", "status": "starting", "model_id": "qwen36-35b", "engine": "llamacpp",
