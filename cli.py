@@ -30,6 +30,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+from b70launcher import launch_errors
 from b70launcher.paths import VERSION as CLI_VERSION
 API_TIMEOUT = 15
 
@@ -98,6 +99,56 @@ class DaemonDown(CliError):
 class AuthError(CliError):
     """Daemon answered but rejected the token — never auto-restart over it."""
     code = 1
+
+
+class LaunchFailed(CliError):
+    """A launch the daemon refused, or that stopped before it was ready.
+    `failure` is the daemon's own description (code, title, message, next
+    steps, log tail) — this CLI renders it and adds nothing."""
+
+    def __init__(self, failure):
+        self.failure = failure or {}
+        super().__init__(self.failure.get("error") or "launch failed")
+
+
+def _failures_of(body):
+    """Every failure in a daemon error body: the `failures` list, or the body
+    itself when it is one failure."""
+    body = body if isinstance(body, dict) else {}
+    return body.get("failures") or ([body] if body.get("error_code") else [])
+
+
+def _print_failure(body, log_tail=True):
+    """The daemon's wording, unchanged: each failure's title, its message,
+    then each next step; then the last log lines when it carries them."""
+    for failure in _failures_of(body):
+        print(f"{ERR} {bold(red(failure.get('error_title') or 'Launch failed'))}", file=sys.stderr)
+        if failure.get("error"):
+            print(wrap(failure["error"], "    "), file=sys.stderr)
+        for step in failure.get("error_next") or []:
+            print(wrap("→ " + step, "    "), file=sys.stderr)
+    tail = (body.get("log_tail") or []) if log_tail else []
+    if tail:
+        print(dim("  ── last log lines ──"), file=sys.stderr)
+        for line in tail:
+            print("  " + dim(line.rstrip()), file=sys.stderr)
+
+
+_FAILURE_KEYS = ("error_code", "error_title", "error_next", "failures", "id", "port",
+                 "suggested_port", "exitcode", "log_tail", "elapsed_s", "load_expected_s",
+                 "gpu", "free_gpus", "owner", "image", "memory", "cause")
+
+
+def _failure_json(body, fallback="launch failed"):
+    """`--json` object for a failed launch: the daemon's failure fields beside
+    `ok` and `error`. The string cause is `error_code`; `code` stays the
+    numeric exit code of every other command."""
+    body = body if isinstance(body, dict) else {}
+    out = {"ok": False, "error": body.get("error") or fallback}
+    for key in _FAILURE_KEYS:
+        if body.get(key) not in (None, []):
+            out[key] = body[key]
+    return out
 
 
 def die(msg, code=1, hint=None):
@@ -1290,37 +1341,76 @@ def _print_plan(out, a):
         print(f"  {dim('client:')} {out['harness_line']}")
 
 
-def _wait_ready(c, rid, timeout):
+def _load_note(entry):
+    """One line on what a starting engine is doing: its phase, or the image
+    download that comes before it."""
+    if entry.get("status") != "starting":
+        return entry.get("phase") or ""
+    pull = entry.get("pull")
+    if pull and not pull.get("finished"):
+        base = f"pulling image {pull.get('label') or pull.get('image') or ''}"
+        if pull.get("pct") is not None:
+            base += f" {pull['pct']}%"
+        return f"{base} · {pull['detail']}" if pull.get("detail") else base
+    note = entry.get("phase") or "loading"
+    return note + " · slower than usual" if entry.get("slow_load") else note
+
+
+def _exit_failure(entry, rid, status):
+    """The daemon's description of an engine that stopped; the CLI only fills
+    in the cases the daemon cannot have seen (stopped, lost after a restart)."""
+    if entry.get("error_code"):
+        return entry
+    if status == "stopped":
+        return {"error_code": "stopped", "error_title": "The launch was stopped",
+                "error": f"{rid} was stopped before it was ready."}
+    if status == "gone":
+        return {"error_code": "daemon_restarted", "error_title": "The launcher daemon restarted",
+                "error": f"{rid} is no longer tracked. The launcher daemon probably restarted; "
+                         "an engine it started in a container may still be running.",
+                "error_next": ["See what is running: `b70 status`.", f"Read its log: `b70 logs {rid}`."]}
+    return {"error_code": "engine_exited", "error_title": launch_errors.TITLES["engine_exited"],
+            "error": f"{rid} stopped before it was ready (status: {status}).",
+            "error_next": [f"Read the log: `b70 logs {rid}`."]}
+
+
+def _wait_ready(c, rid, timeout, quiet=False):
     """Poll /api/state until the engine's OpenAI endpoint answers.
 
     The daemon marks an entry 'running' only after GET /v1/models returns 200,
-    so reaching that state == serving."""
-    w = Wait(f"loading {rid}").start()
+    so reaching that state == serving. Raises LaunchFailed carrying the
+    daemon's failure when the engine stops, or the timeout explanation (how
+    long, how long it usually takes, how to keep waiting or stop). Off a
+    terminal the wait prints a progress line every 15s unless ``quiet``:
+    `--json` keeps stdout to the one object."""
+    w = Wait(f"loading {rid}", quiet=quiet).start()
     deadline = time.time() + timeout
-    note = ""
+    entry, note, seen = {}, "", False
     try:
-        while time.time() < deadline:
+        while True:
             st = c.get("/api/state")
-            ent = next((e for e in st.get("running", []) if e.get("id") == rid), None)
-            status = (ent or {}).get("status", "gone")
-            note = (ent or {}).get("phase") or note
+            found = next((e for e in st.get("running", []) if e.get("id") == rid), None)
+            seen = seen or found is not None
+            entry = found or entry
+            status = entry.get("status", "gone") if seen else "starting"
             if status == "running":
                 w.done()
-                return ent or {}
-            if status == "stopped" or status.startswith("exited"):
+                return entry
+            if status == "stopped" or status.startswith("exited") or status == "gone":
                 w.done()
-                reason = (ent or {}).get("error")
-                raise CliError(reason or f"engine exited during load (status: {status})")
-            w.tick(note or "starting")
+                raise LaunchFailed(_exit_failure(entry, rid, status))
+            if time.time() >= deadline:
+                w.done()
+                raise LaunchFailed(launch_errors.load_timeout(entry, timeout).as_dict())
+            note = _load_note(entry) or note or "starting"
+            w.tick(note)
             time.sleep(1.2)
     except KeyboardInterrupt:
         w.done()
         print(f"\n{WARN} interrupted — {bold(rid)} is still loading in the background")
-        print(f"  {dim('watch:')} b70 logs {rid} -f   {dim('status:')} b70 status   {dim('stop:')} b70 stop {rid}")
+        print(f"  {dim('watch:')} b70 logs {rid} -f   {dim('status:')} b70 status   {dim('stop:')} b70 stop {rid}"
+              f"   {dim('wait again:')} b70 launch <model> --attach")
         raise SystemExit(130)
-    w.done()
-    raise CliError(f"timed out after {fmt_dur(timeout)} waiting for {rid}",
-                   )
 
 
 def cmd_launch(g, a):
@@ -1414,12 +1504,16 @@ def cmd_launch(g, a):
     port = int(cfg.get("port") or 8000)
     rid_guess = f"{cfg['model_id']}-{cfg['engine']}-{port}"
 
-    # already serving? short-circuit before POST (which would spawn a terminal)
+    # already serving? short-circuit before POST (which would spawn a terminal).
+    # `--attach` on an engine that is still loading waits for it instead.
+    attached = None
     if not a.dry_run:
         prev = next((e for e in st.get("running", [])
                      if e.get("id") == rid_guess
                      and e.get("status") in ("running", "starting")), None)
-        if prev:
+        if prev and getattr(a, "attach", False) and prev.get("status") == "starting" and not a.no_wait:
+            attached = prev
+        elif prev:
             if g.json:
                 jprint({"id": rid_guess, "already_running": True,
                         "endpoint": prev.get("endpoint"), "status": prev.get("status")})
@@ -1432,27 +1526,40 @@ def cmd_launch(g, a):
         cfg["dry_run"] = True
     cfg["no_test"] = bool(getattr(a, "no_test", False))
 
-    try:
-        out = spin_while("preparing launch",
-                         lambda: c.post("/api/launch", cfg, timeout=60))
-    except CliError as exc:
-        if not g.json and "not detected" in str(exc).lower() and recipe.get("download"):
-            print(f"{ERR} {red(str(exc))}", file=sys.stderr)
-            print(f"  {dim('get the artifact first:')} b70 download {cfg['model_id']} -e {cfg['engine']}",
-                  file=sys.stderr)
-            return 1
-        if g.json:
-            jprint({"ok": False, "error": str(exc)})
-            return 1
-        die(str(exc))
-
-    if out.get("error"):
-        if g.json:
-            jprint({"ok": False, **out})
-            return 1
-        die(out["error"])
-
-    rid = out.get("id") or rid_guess
+    if attached is not None:
+        rid = attached["id"]
+        out = {"id": rid, "status": "starting"}
+        if not g.json:
+            print(f"{DOT} {bold(rid)} is already loading — waiting for it")
+    else:
+        try:
+            out = spin_while("preparing launch",
+                             lambda: c.post("/api/launch", cfg, timeout=60))
+        except CliError as exc:
+            body = getattr(exc, "body", None) or {}
+            if (not body.get("error_code") and not g.json and "not detected" in str(exc).lower()
+                    and recipe.get("download")):
+                # a daemon without the failure fields: keep the old hint
+                print(f"{ERR} {red(str(exc))}", file=sys.stderr)
+                print(f"  {dim('get the artifact first:')} b70 download {cfg['model_id']} -e {cfg['engine']}",
+                      file=sys.stderr)
+                return 1
+            if g.json:
+                jprint(_failure_json(body, str(exc)))
+                return 1
+            if body.get("error_code"):
+                _print_failure(body)
+                return 1
+            die(str(exc))
+        if out.get("error"):
+            if g.json:
+                jprint({"ok": False, **out})
+                return 1
+            if out.get("error_code"):
+                _print_failure(out)
+                return 1
+            die(out["error"])
+        rid = out.get("id") or rid_guess
     if a.dry_run:
         if g.json:
             jprint(out)
@@ -1460,8 +1567,9 @@ def cmd_launch(g, a):
             _print_plan(out, a)
         return 0
 
-    if g.json:
-        # keep JSON mode quiet — the object below is the contract
+    if g.json or attached is not None:
+        # keep JSON mode quiet — the object below is the contract; an attached
+        # wait already said what it is waiting for
         pass
     else:
         print(f"{OK} launch accepted: {bold(rid)}")
@@ -1480,24 +1588,20 @@ def cmd_launch(g, a):
         return 0
 
     try:
-        ent = _wait_ready(c, rid, a.timeout)
+        ent = _wait_ready(c, rid, a.timeout, quiet=g.json or g.quiet)
+    except LaunchFailed as exc:
+        if g.json:
+            jprint(dict(_failure_json(exc.failure, str(exc)), id=rid))
+            return 1
+        _print_failure(exc.failure)
+        return 1
     except CliError as exc:
+        # the daemon itself stopped answering; the engine is not this CLI's to judge
         if g.json:
             jprint({"id": rid, "ok": False, "error": str(exc)})
             return 1
-        # attach log tail for diagnosis
-        try:
-            lines = (c.get(f"/api/logs?id={urllib.parse.quote(rid)}") or {}).get("lines", [])
-        except CliError:
-            lines = []
         print(f"{ERR} {red(str(exc))}", file=sys.stderr)
-        if lines:
-            print(dim("  ── last log lines ──"), file=sys.stderr)
-            for ln in lines[-12:]:
-                print("  " + dim(ln.rstrip()), file=sys.stderr)
-        if str(exc).startswith("timed out"):
-            print(f"  {dim('the engine may still be loading — watch:')} b70 logs {rid} -f",
-                  file=sys.stderr)
+        print(f"  {dim('the engine keeps loading on its own — check:')} b70 status", file=sys.stderr)
         return 1
 
     endpoint = ent.get("endpoint") or f"http://127.0.0.1:{port}/v1"
@@ -1639,6 +1743,21 @@ def _status_payload(c):
             "downloads": c.get("/api/downloads")}
 
 
+def _status_word(entry):
+    """The STATUS cell: what a starting engine is doing (phase or image
+    download), or why an exited one stopped."""
+    status = entry.get("status", "?")
+    if status == "starting":
+        pull = entry.get("pull")
+        if pull and not pull.get("finished"):
+            pct = f" {pull['pct']}%" if pull.get("pct") is not None else ""
+            return "starting · pulling image" + pct
+        return "starting · " + (entry.get("phase") or "loading")
+    if status == "exited" and entry.get("error_title"):
+        return "exited · " + entry["error_title"]
+    return status + (f" · {entry.get('phase')}" if entry.get("phase") else "")
+
+
 def _print_status(payload):
     st, metrics, dls = payload["state"], payload["metrics"], payload["downloads"]
     ver = st.get("version", "?")
@@ -1660,9 +1779,9 @@ def _print_status(payload):
         for e in running:
             m = metrics.get(e["id"], {}) or {}
             status = e.get("status", "?")
-            phase = e.get("phase")
-            s_disp = green(status) if status == "running" \
-                else yellow(status + (f" · {phase}" if phase else ""))
+            word = _status_word(e)
+            s_disp = green(word) if status == "running" else \
+                red(word) if status.startswith("exited") else yellow(word)
             load = fmt_dur(e["load_s"]) if e.get("load_s") else "-"
             toks = m.get("tok_s")
             rows.append([
@@ -2367,8 +2486,16 @@ def cmd_doctor(g, a):
                 for d in cards]
         print()
         print(table(rows, ["RENDER", "CARD", "ACCESS", "VRAM", "CAP"]))
-    for b in pf.get("blockers", []):
-        print(f"  {ERR} {yellow(b)}")
+    problems = (pf.get("blocker_info") or {}).get("all")
+    if problems is None:  # a daemon without the failure fields
+        problems = [{"error": b} for b in pf.get("blockers", [])]
+    for problem in problems:
+        title = problem.get("error_title")
+        print(f"  {ERR} {bold(red(title)) if title else yellow(problem.get('error', ''))}")
+        if title:
+            print(wrap(problem.get("error", ""), "      "))
+        for step in problem.get("error_next") or []:
+            print(f"      {dim('→')} {step}")
     for n in pf.get("notes", []):
         print(f"  {DOT} {dim(n)}")
     default = pf.get("default") or {}
@@ -2650,6 +2777,8 @@ def build_parser():
                    help="print the resolved launch plan without starting anything")
     s.add_argument("--no-wait", action="store_true",
                    help="return immediately after the launch is accepted")
+    s.add_argument("--attach", action="store_true",
+                   help="if this recipe is already loading, wait for it instead of returning at once")
     s.add_argument("-t", "--timeout", type=int, default=900,
                    help="seconds to wait for the endpoint (default 900)")
     s.add_argument("--no-test", action="store_true", help="skip the automatic answer check")
