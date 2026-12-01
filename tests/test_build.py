@@ -7,6 +7,7 @@ even for dry runs.
 
 Run:  cd b70-launcher && python3 -m unittest discover -s tests -v
 """
+from unittest import mock
 import json
 import unittest
 from pathlib import Path
@@ -178,6 +179,34 @@ class TestBuildLlamaCppNative(LauncherStateCase):
                                use_docker=True))
         self.assertFalse(b["native"])
         self.assertEqual(b["tokens"][0], "docker")
+
+    def test_the_container_listens_where_the_image_health_check_asks(self):
+        # live 2026-12-01: every llama.cpp container said "(unhealthy)" while it
+        # served — the image's HEALTHCHECK curls localhost:8080 and the server
+        # listened on the host port. The host port is only the published side.
+        b = builders.build(cfg(model_id="qwen36-35b", engine="llamacpp", use_docker=True, port=8312))
+        tokens = b["tokens"]
+        self.assertIn("127.0.0.1:8312:8080", tokens)
+        self.assertEqual(tokens[tokens.index("--port") + 1], "8080")
+        self.assertEqual(b["endpoint"], "http://127.0.0.1:8312/v1")
+
+    def test_an_inner_port_that_is_not_a_port_refuses_the_build(self):
+        # review of #43: a junk override (null, "", 70000) made build() raise a
+        # TypeError (HTTP 500) or failed later as an opaque docker run error
+        for engine, model_id in (("llamacpp", "qwen36-35b"), ("exl3", "qwen38-27b-sc5")):
+            recipe = next(m for m in catalog.RECIPES["models"] if m["id"] == model_id)["recipes"][engine]
+            for bad in (None, "", "8080", 0, 70000, True):
+                with self.subTest(engine=engine, value=bad), \
+                        mock.patch.dict(recipe, {"inner_port": bad}):
+                    b = builders.build(cfg(model_id=model_id, engine=engine, use_docker=True, port=8312))
+                    self.assertIn("inner_port", b.get("error") or "", b.get("cmd"))
+
+    def test_a_native_server_listens_on_the_port_asked_for(self):
+        f = write_file(FAKE_HOME / "bin" / "llama-server", mode=0o755)
+        catalog.SETTINGS["llama_bin"] = str(f)
+        b = builders.build(cfg(model_id="qwen36-35b", engine="llamacpp", port=8312))
+        self.assertTrue(b["native"])
+        self.assertEqual(b["tokens"][b["tokens"].index("--port") + 1], "8312")
 
     def test_missing_binary_falls_back_to_docker(self):
         catalog.SETTINGS["llama_bin"] = str(TMP / "no-such-bin")
