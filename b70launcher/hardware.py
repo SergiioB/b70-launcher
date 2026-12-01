@@ -25,7 +25,7 @@ POWER_PREV = {}   # pci -> (ts, energy1_input uJ) for live watt estimation
 VRAM_CACHE = {}   # pci -> (ts, used_gb, total_gb); _vram_mm sudo-forks per GPU
 
 BUSY_VRAM_MIB = 4096  # heuristic floor — proof requires engine attribution
-CLIENT_CACHE = {"ts": 0.0, "data": []}
+CLIENT_CACHE = {"ts": 0.0, "data": [], "gen": 0}
 
 # Probe roots. Production always reads the real ones; the test fixture points
 # them at a fake tree so a result never depends on the machine running the
@@ -478,8 +478,9 @@ DESKTOP_EXE_RE = re.compile(DESKTOP_EXE_PATTERN, re.I)
 
 def invalidate_clients():
     """Forget the cached client list: the launcher just started or ended an
-    engine, so what /proc showed up to 10 s ago is no longer the truth."""
-    CLIENT_CACHE["ts"] = 0
+    engine, so what /proc showed up to 10 s ago is no longer the truth. The
+    generation also voids a scan already running: its rows predate the change."""
+    CLIENT_CACHE.update(ts=0, gen=CLIENT_CACHE.get("gen", 0) + 1)
 
 
 def owned_by(client, owned_pids):
@@ -513,6 +514,7 @@ def gpu_clients(proc_root=None):
     proc_root = PROC_ROOT if proc_root is None else proc_root
     if proc_root == "/proc" and time.monotonic() - CLIENT_CACHE["ts"] < 10:
         return CLIENT_CACHE["data"]
+    gen = CLIENT_CACHE.get("gen", 0)
     code = r'''
 import glob,json,os,re,sys
 PROC=sys.argv[1]
@@ -599,7 +601,7 @@ print(json.dumps(out))
         if isinstance(p, dict):
             m = _DOCKER_CG_RE.search(p.get("cgroup") or "")
             p["container"] = m.group(1) if m else ""
-    if proc_root == "/proc":
+    if proc_root == "/proc" and CLIENT_CACHE.get("gen", 0) == gen:
         CLIENT_CACHE.update(ts=time.monotonic(), data=data)
     return data
 

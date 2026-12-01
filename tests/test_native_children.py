@@ -9,6 +9,7 @@ signal sent to a real process.
 """
 import os
 import signal
+import tempfile
 import subprocess
 import sys
 import time
@@ -184,6 +185,21 @@ class TestClientsAfterStartAndStop(NativeChildrenCase):
         scan()
         self.assertEqual(len(calls), 2, "the first read after a stop must look at /proc again")
 
+    def test_a_change_during_a_scan_voids_that_scan(self):
+        # review of #44: a scan begun before a stop wrote its pre-stop rows back
+        # after the invalidation, and they were served for another 10 s
+        calls, scan = self.scan_counter()
+
+        def changed_mid_scan(cmd, **kw):
+            calls.append(cmd)
+            hardware.invalidate_clients()   # a stop lands while /proc is read
+            return mock.Mock(returncode=0, stdout="[]", stderr="")
+
+        with mock.patch.object(hardware.subprocess, "run", side_effect=changed_mid_scan):
+            scan()
+        scan()
+        self.assertEqual(len(calls), 2, "rows read before the change were served after it")
+
     def test_starting_an_engine_drops_the_cached_client_list(self):
         calls, scan = self.scan_counter()
         scan()
@@ -225,6 +241,58 @@ class TestStopTakesTheWholeGroup(NativeChildrenCase):
         while self._alive(child) and time.monotonic() < deadline:
             time.sleep(.05)
         self.assertFalse(self._alive(child), "the engine's child outlived `b70 stop`")
+
+    def test_the_group_gets_its_grace_before_any_kill(self):
+        # review of #44: the wait was untested; a child that cleans up on SIGTERM
+        # must finish its cleanup, not be SIGKILLed at once
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        marker = os.path.join(tmp.name, "cleaned")
+        script = ("import os,signal,sys,time\n"
+                  "pid=os.fork()\n"
+                  "if pid==0:\n"
+                  "    def bye(*_):\n"
+                  "        time.sleep(0.3)\n"
+                  f"        open({str(marker)!r},'w').close()\n"
+                  "        os._exit(0)\n"
+                  "    signal.signal(signal.SIGTERM, bye)\n"
+                  "    time.sleep(60)\n"
+                  "else:\n"
+                  "    print(pid, flush=True)\n"
+                  "    time.sleep(60)\n")
+        child = self._start(script)
+        with mock.patch.object(runtime, "persist_state"), mock.patch.object(runtime, "STOP_GROUP_S", 5):
+            self.assertTrue(runtime.stop_server(RID))
+        self.assertTrue(os.path.exists(marker), "the child was killed before it could clean up")
+        self.assertFalse(self._alive(child))
+
+    def test_a_leader_that_died_on_its_own_still_has_its_child_stopped(self):
+        # review of #44: with the leader already reaped, stop said "stopped" and
+        # the child kept the card
+        script = ("import os,sys,time\n"
+                  "pid=os.fork()\n"
+                  "if pid==0:\n"
+                  "    time.sleep(60)\n"
+                  "else:\n"
+                  "    print(pid, flush=True)\n"
+                  "    os._exit(1)\n")
+        child = self._start(script)
+        runtime.RUNNING[RID]["proc"].wait(5)   # the status loop reaps a dead leader
+        with mock.patch.object(runtime, "persist_state"), mock.patch.object(runtime, "STOP_GROUP_S", 1):
+            self.assertTrue(runtime.stop_server(RID))
+        deadline = time.monotonic() + 3
+        while self._alive(child) and time.monotonic() < deadline:
+            time.sleep(.05)
+        self.assertFalse(self._alive(child), "the dead leader's child outlived `b70 stop`")
+
+    def _start(self, script):
+        proc = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE,
+                                text=True, start_new_session=True)
+        child = int(proc.stdout.readline())
+        self.addCleanup(proc.stdout.close)
+        self.addCleanup(lambda: [self._kill(p) for p in (child, proc.pid)])
+        runtime.RUNNING[RID].update(pid=proc.pid, proc=proc)
+        return child
 
     @staticmethod
     def _alive(pid):

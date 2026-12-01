@@ -1584,7 +1584,21 @@ def stop_server(rid):
                 os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait(timeout=5)
             _drain_group(proc.pid)
-        elif e.get("native") and _pid_alive(e.get("pid")):
+        elif proc and not os.path.exists(f"/proc/{proc.pid}"):
+            # the leader died on its own (crash, OOM) and a child of it may still
+            # hold the card. Its number cannot lead anyone else's group while
+            # that child is in it (the kernel keeps a pid in use as a pgid); a
+            # live /proc/<pid> would be a new process that took the number, so
+            # the group is signalled only while its leader slot is empty
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            _drain_group(proc.pid)
+        elif not proc and e.get("native") and _pid_alive(e.get("pid")):
+            # adopted after a restart (no Popen): the pid was re-verified then.
+            # An entry that has a Popen whose leader is gone never lands here:
+            # its number may belong to someone else by now
             os.kill(int(e["pid"]), signal.SIGTERM)
             deadline = time.monotonic() + 5
             while _pid_alive(e["pid"]) and time.monotonic() < deadline:
