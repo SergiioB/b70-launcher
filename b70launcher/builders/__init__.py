@@ -12,7 +12,7 @@ card's hwmon cap).
 import os
 from pathlib import Path
 
-from .. import catalog, launch_errors, scan
+from .. import hardware, catalog, launch_errors, scan
 from ..paths import IS_WIN
 from . import common
 from .common import BuildError, Bld
@@ -131,6 +131,25 @@ def _kind_builder(kind):
     return None
 
 
+def _display_sentence(b):
+    """The one plan warning about card(s) that also drive the desktop, written
+    after the builder ran so it states what really happened: the budget the
+    engine got (only engines that take one), and any context step-down."""
+    if not getattr(b, "display_gpus", None):
+        return None
+    adjust = list(getattr(b, "display_adjustments", []) or [])
+    tail = f" {adjust[0][0].upper()}{adjust[0][1:]}." if adjust else ""
+    capped = getattr(b, "gmu_capped", None)
+    devices = (b.preflight or {}).get("devices") or []
+    if capped and capped[1] < capped[0] and len(b.gpus) == 1:
+        gpu = b.gpus[0]
+        device = devices[gpu] if 0 <= gpu < len(devices) else {}
+        return hardware.display_cap_warning(gpu, device, capped[0], capped[1], b.ctx, devices) + tail
+    cards = "; ".join(f"GPU {g} drives the desktop ({(d.get('desktop_vram_mib') or 0):,.0f} MiB "
+                      "desktop VRAM in use)" for g, d in b.display_gpus)
+    return f"{cards}; the engine shares the card with the desktop.{tail}"
+
+
 def build(cfg):
     warns = []
     model = engine = None  # set once the launch target is known, for a refusal's fields
@@ -180,6 +199,9 @@ def build(cfg):
             return _refused(cfg, model, engine, f"unknown recipe kind {recipe.get('kind')}", warns)
         out = builder(b)
         tokens = out["tokens"]
+        display = _display_sentence(b)
+        if display:
+            warns.append(display)
         image = out.get("effective_binary") or recipe.get("image", "")
         return {
             "cmd": common.pretty(tokens), "tokens": tokens,

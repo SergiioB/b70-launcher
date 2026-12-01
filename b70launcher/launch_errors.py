@@ -595,6 +595,15 @@ def port_failure(port, holder=None, loading=None, owner=None, suggested=None,
         rid = holder.get("id")
         what = f"an engine this launcher started ({holder.get('model') or rid})"
         steps = [f"Open it instead: `b70 open {port}`.", f"Or stop it first: `b70 stop {rid}`."]
+    elif loading is not None and loading.get("status") == "stopping":
+        rid = loading.get("id")
+        what = f"{rid}, which is being stopped and has not exited yet"
+        steps = ["Wait for it to exit: `b70 status` shows it until it is gone.",
+                 f"Or ask again: `b70 stop {rid}`."]
+    elif loading is not None and loading.get("status") == "stop_failed":
+        rid = loading.get("id")
+        what = f"{rid}, which could not be stopped and is still running"
+        steps = [f"Stop it: `b70 stop {rid}`.", f"See why it did not stop: `b70 logs {rid}`."]
     elif loading is not None:
         rid = loading.get("id")
         what = f"{rid}, another launch that is still loading"
@@ -678,14 +687,20 @@ def gpu_no_access(gpu, render=""):
          "Check with `b70 doctor`."], gpu=gpu)
 
 
-def gpu_busy(gpu, busy_by="", owner="", stop_id="", free_gpus=(), model_id="", engine="", path=None):
+def gpu_busy(gpu, busy_by="", owner="", stop_id="", free_gpus=(), model_id="", engine="", path=None,
+             owner_state=""):
     """Something holds the card: a launcher-tracked engine (``owner`` rid) or a
     foreign workload (``busy_by`` from the preflight, stoppable as
     ``stop_id``, a `pid:<n>` id or a container name). ``free_gpus`` lists the
-    cards that are free (None when the caller has not looked)."""
+    cards that are free (None when the caller has not looked). ``owner_state``
+    is the tracked engine's state when it is not simply serving."""
     if owner:
-        what = f"{owner}, an engine this launcher started"
-        stop = f"Stop it first: `b70 stop {owner}`."
+        what = {"stopping": f"{owner}, an engine this launcher is stopping (it has not exited yet)",
+                "stop_failed": f"{owner}, an engine this launcher could not stop and that is still running",
+                }.get(owner_state, f"{owner}, an engine this launcher started")
+        stop = (f"Stop it: `b70 stop {owner}`." if owner_state == "stop_failed" else
+                f"Wait for it to exit (`b70 status`), or ask again: `b70 stop {owner}`."
+                if owner_state == "stopping" else f"Stop it first: `b70 stop {owner}`.")
     else:
         what = busy_by or "another program"
         stop = (f"Stop it first: `b70 stop {stop_id}`." if stop_id else

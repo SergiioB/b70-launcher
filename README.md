@@ -76,6 +76,11 @@ b70 stop                     # stop the model
 - **Passwordless sudo** for the EXL3 daemon commands (`sudo -n`), only if you
   launch EXL3 recipes.
 
+## What is new in 0.6.37
+
+- **A card that drives the desktop is no longer the default launch card (F4).** The default for a single-card recipe is the first free B70 that does not drive the display; the desktop card is used only when it is the only free one. One choice in `hardware.default_launch_gpus` feeds the CLI default, the interactive picker, `/api/build` when no `gpus` are sent, and the app's preselected card — the two copies of the rule (in `cli.py` and `builders/common.py`) are now one. Found on a 2× B70 desktop: GPU 0 drove the desktop (5,213 MiB), `b70 launch inkling2-mini -e vllm -g 0` capped the budget at 0.81 but kept the 90,112-token context, and vLLM refused after 54 s (7.5 GiB KV needed, 4.07 GiB available); the same recipe on the free card loaded in 99 s.
+- **A launch on a display card says so before it starts.** When the desktop reserve leaves less VRAM than the recipe's own `gmu` budget, the plan warning, `b70` and the app name the desktop VRAM in use, say the recipe's context may not fit, and name the free card to use instead (`-g 1`). The step-down itself is unchanged, and an explicit `--ctx` is never lowered. Multi-card recipes are untouched.
+
 ## What is new in 0.6.36
 
 - **Every launch failure says what happened and what to do (#34).** Docker not installed, not running or refusing your user; a port already taken (with the program using it and a free port to use instead); a busy, missing or inaccessible GPU; an engine that stops while loading (the last useful log lines, and the cause only when the log or exit status states it: out of memory, killed, a rejected option, a missing file); a load that takes longer than usual. The CLI and the app show the same title, sentence and next steps.

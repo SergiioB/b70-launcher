@@ -970,11 +970,11 @@ function gpuChoices(r){const devices=deviceList();const need=gpuCount(r);
   return sizes.flatMap(k=>combos(k)).map(ix=>{const ds=ix.map(devAt);const reasons=ds.map(why).filter(Boolean);
     const links=ds.map(d=>d.pcie?.gen?`${d.pcie.gen}.0 x${d.pcie.width}`:'?');
     const label=ix.length===1
-      ?`GPU ${ix[0]}${ds[0].label?' · '+ds[0].label.replace(' · ',' '):''}${ds[0].pcie?.gen?' · '+linkText(ds[0].pcie):''}`
+      ?`GPU ${ix[0]}${ds[0].label?' · '+ds[0].label.replace(' · ',' '):''}${ds[0].pcie?.gen?' · '+linkText(ds[0].pcie):''}${(ds[0].drives_display??ds[0].is_display)?' · display':''}`
       :`GPUs ${ix.join(' + ')} · PCIe ${links.join(' + ')}${need===1?' · split across cards':''}`;
     return{value:ix.join(','),label:reasons.length?`${label} — ${reasons.join(', ')}`:label,disabled:reasons.length>0};});}
 function renderGpus(){const r=recipe();if(!r)return;const devices=deviceList();const need=gpuCount(r);
-  const sig=JSON.stringify([devices.map(d=>[d.label,d.busy,d.busy_by,d.accessible,d.b70,d.pcie]),recipeKey()]);
+  const sig=JSON.stringify([devices.map(d=>[d.label,d.busy,d.busy_by,d.accessible,d.b70,d.pcie,d.is_display,d.drives_display,d.desktop_vram_mib]),recipeKey()]);
   const values=gpuChoices(r);const cc=cardsCheck(r);
   if(!values.length||values.every(v=>v.disabled)){S.sig.gpus='';
     $('gpu').innerHTML=`<option value="" selected>${cc.enough?'No free GPU':`Needs ${gpuWord(need)}`}</option>`;
@@ -990,7 +990,8 @@ function renderGpus(){const r=recipe();if(!r)return;const devices=deviceList();c
   const slow=sel.length>1&&(sel.some(d=>linkSlow(d.pcie))||new Set(sel.map(d=>linkText(d.pcie))).size>1);
   $('gpu-hint').textContent=need>1?(slow?'The cards trade data on every token, so the slowest PCIe link sets the speed.'
     :`Uses ${need} cards. Each one's PCIe link is shown; set it under Hardware if it is wrong.`)
-    :sel.length>1?'Splits the model across both cards. One card is enough for this recipe.':'Only free, accessible cards can launch.';}
+    :sel.length>1?'Splits the model across both cards. One card is enough for this recipe.'
+    :'Only free, accessible cards can launch. A card that drives the display is picked only when no other card is free.';}
 
 function renderClients(){const c=clients();const prev=$('client').value;
   $('client').innerHTML=CLIENTS.map(([id,label])=>{
@@ -1116,6 +1117,8 @@ function renderCookbook(){const m=model(),r=recipe(),mt=match();if(!m||!r)return
 function sessionStatus(e){if(e.status==='running')return['running','Ready','Serving; the endpoint answered /v1/models'];
   if(e.status==='starting')return['starting',e.phase||'Starting','Loading; the endpoint is not accepting requests yet'];
   if(e.status==='exited')return['exited',`Exited${e.exitcode==null?'':' ('+e.exitcode+')'}`,'The engine process ended'];
+  if(e.status==='stopping')return['starting','Stopping','Waiting for the engine to exit; it still holds its port and GPU'];
+  if(e.status==='stop_failed')return['exited','Stop failed',`${e.error||'The engine is still running.'} It still holds its port and GPU; press Stop again (${e.clear_cmd||'b70 stop '+e.id}).`];
   return['',e.status||'',''];}
 /* Honest first-load note per engine kind until this machine has a measured load
    of the recipe. The daemon writes it (b70launcher/launch_errors.py). */
@@ -1218,7 +1221,7 @@ function renderSession(){const e=currentSession();const box=$('session');
       </div>
       <p class="client-line">${openState}</p>
       <p class="test-line ${t.state==='passed'?'good':t.state==='failed'?'danger':''}">${
-        t.state==='passed'?`Test answered in ${t.elapsed_s}s${t.tok_s!=null?` · ${t.tok_s} tok/s end to end (includes the wait for the first token; real speed is in Usage)`:''} — <button class="mini" type="button" id="view-answer">view answer</button>`
+        t.state==='passed'?`Test answered in ${t.elapsed_s}s${t.tok_s!=null?` · ${t.tok_s} tok/s end to end (includes the wait for the first token; real speed is in Usage)`:''} — <button class="mini" type="button" id="view-answer">view answer</button>${t.warning?`<br><span class="warning">${esc(t.warning)}</span>`:''}`
         :t.state==='running'?'Testing answer…'
         :t.state==='failed'?`Test failed: ${esc(t.error||'no answer')}`
         :cls==='running'?'Not tested yet':'Test runs once the endpoint is ready'}</p>
@@ -1301,7 +1304,7 @@ function gpuCardHtml(d,i){const c=cardReading(d,i);const p=d.pcie||{};
     ...LINK_CHOICES.map(([g,w])=>`<option value="${g}x${w}"${p.source==='user'&&p.gen===g&&p.width===w?' selected':''}>PCIe ${g}.0 x${w}</option>`)].join('');
   const pct=c.used!=null&&c.total?Math.min(100,c.used/c.total*100):null;
   const memCls=pct==null?'':pct>=90?'crit':pct>=80?'hot':'';
-  const isDisplay=Boolean(d.is_display)||(d.desktop_vram_mib||0)>0;
+  const isDisplay=Boolean(d.drives_display??(d.is_display||(d.desktop_vram_mib||0)>0));
   const badge=isDisplay?`<span class="gpu-badge display">Display${d.desktop_vram_mib?` · ~${Math.round(d.desktop_vram_mib)} MiB desktop`:''}</span>`
     :'<span class="gpu-badge dedicated">Dedicated</span>';
   const cap=c.p.cap_w??d.power_cap_w;

@@ -30,9 +30,13 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from b70launcher import launch_errors
+from b70launcher import hardware, launch_errors
+from b70launcher.builders.common import default_gpus
 from b70launcher.paths import VERSION as CLI_VERSION
 API_TIMEOUT = 15
+# /api/stop waits for the container to exit: two docker commands of up to 60 s
+# each (runtime.DOCKER_STOP_S) plus the state checks after a timeout.
+STOP_TIMEOUT = 180
 
 # ── styling ──────────────────────────────────────────────────────────────
 
@@ -469,34 +473,44 @@ def _preflight_cards(pf):
             "b70": c.get("b70", True),
             "vram_used_mib": c.get("vram_used_mib"),
             "vram_total_mib": c.get("vram_total_mib"),
+            "is_display": bool(c.get("is_display")),
+            "drives_display": bool(c.get("drives_display", c.get("is_display"))),
+            "desktop_vram_mib": c.get("desktop_vram_mib"),
         })
     return out
 
 
-def default_gpus(recipe, preflight=None):
-    """GPU selection a recipe implies when the user doesn't pass --gpus.
-
-    Recipes that declare `gpus`/`tp` (dual-card tensor split / TP2) need those
-    indices sent, or build() tensor-splits across a single device. For single-card
-    recipes, prefer the first free B70 card from `preflight` when available."""
-    g = recipe.get("gpus")
-    if isinstance(g, list) and g and all(isinstance(i, int) and i in (0, 1) for i in g):
-        return sorted(set(g))
-    tp = recipe.get("tp")
-    if isinstance(tp, int) and tp > 1:
-        return list(range(min(tp, 2)))
-    if recipe.get("kind") == "vllm-tp2":
-        return [0, 1]
-    if isinstance(preflight, dict):
-        d_gpus = (preflight.get("default") or {}).get("gpus")
-        if isinstance(d_gpus, list) and d_gpus and isinstance(d_gpus[0], int):
-            return [d_gpus[0]]
-        for c in _preflight_cards(preflight):
-            if not c["busy"] and c["accessible"] and c["b70"]:
-                return [c["index"]]
-    return [0]
+def _card_note(card):
+    """` · display card (5,213 MiB desktop)` for a card that drives the desktop."""
+    if not card.get("drives_display", card.get("is_display")):
+        return ""
+    desk = card.get("desktop_vram_mib") or 0
+    return dim(f" · display card ({desk:,.0f} MiB desktop)" if desk else " · display card")
 
 
+def _display_launch_warning(c, model_id, engine, ctx, gpus):
+    """The plan's display-card sentence, said before the launch starts. It
+    comes from the daemon's own dry build, so the numbers are the budget the
+    engine will really get (and engines that take no budget never get one)."""
+    if c is None:
+        return None
+    cfg = {"model_id": model_id, "engine": engine, "gpus": list(gpus or []), "dry_run": True}
+    if ctx:
+        cfg["ctx"] = ctx
+    try:
+        built = c.post("/api/build", cfg, timeout=30)
+    except CliError:
+        return None
+    return next((w for w in built.get("warnings") or []
+                 if "drives the desktop" in w and "may not fit" in w), None)
+
+
+def _entry_on_port(entries, port):
+    """The entry that owns ``port`` now: a live one wins over a stopped,
+    exited or failed one left on a port that has been reused."""
+    rank = {"running": 0, "starting": 1, "stopping": 2, "stop_failed": 3}
+    owners = [e for e in entries if e.get("port") == port and e.get("status") in rank]
+    return min(owners, key=lambda e: rank[e["status"]], default=None)
 
 
 def resolve_rid(client, query, allow_port=True):
@@ -515,9 +529,9 @@ def resolve_rid(client, query, allow_port=True):
         if e.get("id") == q:
             return e, state
     if allow_port and q.isdigit():
-        for e in running:
-            if e.get("port") == int(q):
-                return e, state
+        owner = _entry_on_port(running, int(q))
+        if owner:
+            return owner, state
     matches = [e for e in running if q.lower() in (e.get("id") or "").lower()
                or q.lower() in (e.get("model") or "").lower()
                or q.lower() in (e.get("model_id") or "").lower()]
@@ -1197,7 +1211,7 @@ def _interactive_launch_opts(st, model, engine, recipe, a, c=None):
                     status = green("free")
                 rec_mark = (" " + yellow("★ default")) if [idx] == def_gpus else ""
                 print(f"  {cyan('[' + str(idx) + ']')} GPU {idx} · {label}"
-                      + (f" ({pci})" if pci else "") + f" · {status}{rec_mark}")
+                      + (f" ({pci})" if pci else "") + f" · {status}{_card_note(card)}{rec_mark}")
             if len(cards) >= 2:
                 both_busy = any(card["busy"] for card in cards[:2])
                 both_status = yellow("busy") if both_busy else green("free")
@@ -1205,6 +1219,9 @@ def _interactive_launch_opts(st, model, engine, recipe, a, c=None):
                 print(f"  {cyan('[0,1]')} Both GPUs (0,1) · {both_status}{rec_mark}")
         raw_gpu = _ask(f"{bold('gpu')} [{dim(def_gpu_str)}]{bold(':')} ")
         chosen_gpus = parse_gpus(raw_gpu) if raw_gpu else def_gpus
+        display_warn = _display_launch_warning(c, model["id"], engine, a.ctx, chosen_gpus)
+        if display_warn:
+            print(f"  {WARN} {yellow(display_warn)}")
 
         # Offer to stop blocking workloads if a chosen GPU is busy
         card_by_idx = {card["index"]: card for card in cards}
@@ -1300,6 +1317,9 @@ def _interactive_confirm(g, c, st, matches, model, engine, recipe, a):
         fix = ("Pick another card with -g, or stop it: b70 stop" if a.gpus
                else "Press o to pick another GPU, or stop it: b70 stop")
         print(f"  {WARN} {yellow('In use by ' + held_by + '.')} {dim(fix)}")
+    display_warn = _display_launch_warning(c, model["id"], engine, ctx, gpus)
+    if display_warn:
+        print(f"  {WARN} {yellow(display_warn)}")
     while True:
         raw = _ask(f"  {dim('[Enter = launch, o = options, q = quit]')} ").lower()
         if raw in ("o", "options"):
@@ -1554,6 +1574,13 @@ def cmd_launch(g, a):
                 print(f"{DOT} {bold(rid_guess)} is already {prev.get('status')}")
                 print(f"  {dim('endpoint:')} {prev.get('endpoint')}   {dim('open:')} b70 open {port}")
             return 0
+        # said before anything starts: a display card leaves less VRAM than the
+        # recipe was tuned for, and the free card is named
+        display_warn = None if attached is not None else _display_launch_warning(
+            c, cfg["model_id"], cfg["engine"], cfg.get("ctx"), gpus)
+        if display_warn:
+            print(f"  {WARN} {yellow(display_warn)}", file=sys.stderr if g.json else sys.stdout)
+
 
     if a.dry_run:
         cfg["dry_run"] = True
@@ -1673,10 +1700,27 @@ def cmd_launch(g, a):
         print(f"  {dim('         ')}  OPENAI_API_KEY=local-b70")
         if test.get("state") == "passed":
             print(f"  {OK} answered in {test.get('elapsed_s')}s")
+            if test.get("warning"):
+                print(f"  {WARN} {yellow(test['warning'])}")
         print(f"  {dim('next')}      b70 test {rid} · b70 open {port} · b70 stop {rid}")
     if a.open:
         _open_url(f"http://127.0.0.1:{port}", g, label="engine")
     return 0
+
+
+def _stop_pool(st, everything):
+    """Ids `b70 stop` acts on when no name is given. An engine that is up (or
+    loading) and foreign GPU workloads are the targets; an entry that is
+    stopping or could not stop is one only when nothing else is, or with
+    --all, so a stuck leftover never hides the engine you mean."""
+    running = st.get("running", [])
+    live = [e["id"] for e in running if e.get("status") in ("running", "starting")]
+    stuck = [e["id"] for e in running if e.get("status") in ("stopping", "stop_failed")]
+    foreign = [f["id"] for f in ((st.get("preflight") or {}).get("foreign") or [])
+               if f.get("id") and f["id"] not in live + stuck]
+    if everything:
+        return live + stuck + foreign
+    return (live + foreign) or stuck
 
 
 def _resolve_stop_target(st, query):
@@ -1687,13 +1731,17 @@ def _resolve_stop_target(st, query):
         die("no engines running", hint="launch one first: b70 launch <model>")
     q = str(query or "").strip()
     if not q:
-        if len(active) == 1:
-            return active[0]
+        pool = _stop_pool(st, False)
+        if len(pool) == 1:
+            return pool[0]
         die("several servers match — pick one",
-            hint="active: " + ", ".join(active) + "  (or pass --all)")
+            hint="active: " + ", ".join(pool) + "  (or pass --all)")
     for e in running:
-        if e.get("id") == q or (q.isdigit() and e.get("port") == int(q)):
+        if e.get("id") == q:
             return e["id"]
+    owner = _entry_on_port(running, int(q)) if q.isdigit() else None
+    if owner:
+        return owner["id"]
     q_pid = q[4:] if q.startswith("pid:") else q
     for f in foreign:
         if f.get("id") == q or f.get("cname") == q or (q_pid.isdigit() and f.get("pid") == int(q_pid)):
@@ -1713,16 +1761,23 @@ def _resolve_stop_target(st, query):
     die(f"no server matches {query!r}", hint="active: " + ", ".join(active))
 
 
+def _still_up(c, rid):
+    """True unless the daemon answers and shows ``rid`` gone or stopped."""
+    try:
+        st = c.get("/api/state")
+    except CliError:
+        return True
+    ids = {e["id"] for e in st.get("running", []) if e.get("status") != "stopped"}
+    ids |= {f["id"] for f in ((st.get("preflight") or {}).get("foreign") or []) if f.get("id")}
+    return rid in ids
+
+
 def cmd_stop(g, a):
     c = daemon_client(g)
     st = c.get("/api/state")
     ids = []
     if a.all or not a.rids:
-        live = [e["id"] for e in st.get("running", [])
-                if e.get("status") in ("running", "starting")]
-        foreign_ids = [f["id"] for f in ((st.get("preflight") or {}).get("foreign") or [])
-                       if f.get("id") and f["id"] not in live]
-        active = live + foreign_ids
+        active = _stop_pool(st, a.all)
         if not active:
             if g.json:
                 jprint({"stopped": [], "failed": []})
@@ -1736,8 +1791,12 @@ def cmd_stop(g, a):
     stopped, failed = [], []
     for rid in ids:
         try:
-            res = c.post("/api/stop", {"id": rid})
+            res = c.post("/api/stop", {"id": rid}, timeout=STOP_TIMEOUT)
             (stopped if res.get("ok") else failed).append(rid)
+        except DaemonDown:
+            # the daemon may still be stopping it after this client gave up:
+            # report what is true now, not that the wait ended
+            (failed if _still_up(c, rid) else stopped).append(rid)
         except CliError:
             failed.append(rid)
     if g.json:
@@ -1799,7 +1858,8 @@ def _status_word(entry):
         return "starting · " + (entry.get("phase") or "loading")
     if status == "exited" and entry.get("error_title"):
         return "exited · " + entry["error_title"]
-    return status + (f" · {entry.get('phase')}" if entry.get("phase") else "")
+    phase = entry.get("phase")
+    return status + (f" · {phase}" if phase and phase != status else "")
 
 
 def _print_status(payload):
@@ -1825,7 +1885,7 @@ def _print_status(payload):
             status = e.get("status", "?")
             word = _status_word(e)
             s_disp = green(word) if status == "running" else \
-                red(word) if status.startswith("exited") else yellow(word)
+                red(word) if status.startswith("exited") or status == "stop_failed" else yellow(word)
             load = fmt_dur(e["load_s"]) if e.get("load_s") else "-"
             toks = m.get("tok_s")
             rows.append([
@@ -1837,6 +1897,15 @@ def _print_status(payload):
         print()
         print(table(rows, ["SERVER", "PORT", "STATUS", "LOAD", "RATE", "REQS", "TOK IN/OUT"],
                     drop=(3, 4)))
+        # an entry that is stopping or could not stop still holds its port and
+        # cards: name what it blocks and the command that clears it
+        for e in running:
+            if e.get("status") in ("stopping", "stop_failed"):
+                holds = f"port {e.get('port')}" + "".join(f", GPU {g}" for g in e.get("gpus") or [])
+                why = ("could not be stopped and still runs" if e["status"] == "stop_failed"
+                       else "is being stopped and has not exited yet")
+                print(f"  {yellow('blocks ' + holds)}: {e['id']} {why} — "
+                      f"{bold(e.get('clear_cmd') or 'b70 stop ' + e['id'])}")
 
     if foreign:
         f_rows = []
@@ -1966,7 +2035,8 @@ def cmd_test(g, a):
     try:
         out = spin_while(
             f"{rid or 'port ' + str(port)} thinking",
-            lambda: c.post("/api/test_prompt", {"port": port, "prompt": prompt},
+            lambda: c.post("/api/test_prompt",
+                           {"port": port, "prompt": prompt, **({"id": rid} if rid else {})},
                            timeout=130))
     except CliError as exc:
         die(str(exc), hint=None if rid else
@@ -1987,6 +2057,8 @@ def cmd_test(g, a):
     rate = f"{toks / lat:.1f} tok/s end to end, includes the wait for the first token" if lat else "-"
     print(f"{OK} {bold(rid or 'port ' + str(port))} answered in {lat}s ({toks} tok, {rate})")
     print(f"  {dim('model:')} {out.get('model')}")
+    if out.get("warning"):
+        print(f"  {WARN} {yellow(out['warning'])}")
     print()
     print(out.get("answer", ""))
     if getattr(a, "show_thinking", False) and out.get("reasoning"):
