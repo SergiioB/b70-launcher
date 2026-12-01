@@ -1218,7 +1218,7 @@ function renderSession(){const e=currentSession();const box=$('session');
       </div>
       <p class="client-line">${openState}</p>
       <p class="test-line ${t.state==='passed'?'good':t.state==='failed'?'danger':''}">${
-        t.state==='passed'?`Test answered in ${t.elapsed_s}s${t.tok_s!=null?` · ${t.tok_s} tok/s end to end (includes the wait for the first token; real speed is in Usage)`:''} — <button class="mini" type="button" id="view-answer">view answer</button>`
+        t.state==='passed'?`Test answered in ${t.elapsed_s}s${t.tok_s!=null?` · ${t.tok_s} tok/s end to end (includes the wait for the first token; real speed is in Usage)`:''} — <button class="mini" type="button" id="view-answer">view answer</button>${t.warning?`<br><span class="warning">${esc(t.warning)}</span>`:''}`
         :t.state==='running'?'Testing answer…'
         :t.state==='failed'?`Test failed: ${esc(t.error||'no answer')}`
         :cls==='running'?'Not tested yet':'Test runs once the endpoint is ready'}</p>

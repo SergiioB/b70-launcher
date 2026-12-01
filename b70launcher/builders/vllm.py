@@ -1,7 +1,7 @@
 """vLLM builders: generic, tp2, arext (AutoRound), mtp, dflash.
 
-Every container kind adds `--reasoning-parser` from the recipe's
-`reasoning_parser`; `vllm-native` takes it through `fixed_flags`."""
+Every kind adds `--reasoning-parser` from the recipe's `reasoning_parser`
+unless its fixed_flags (or the caller's extras) already carry one."""
 import json
 import re
 import shlex
@@ -677,7 +677,7 @@ def build_native(b):
         # asked for; vision runs with image inputs capped at 4 per prompt
         fixed = [f for f in fixed if f != "--language-model-only"]
         serve += ["--limit-mm-per-prompt", '{"image":4}']
-    serve += fixed + b.extra
+    serve += fixed + _reasoning_flags(recipe, fixed, b.extra) + b.extra
 
     # Keep VLLM_RPC_BASE_PATH short under /tmp to stay below Linux's 107-byte sun_path limit.
     cmd = (

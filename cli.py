@@ -1650,6 +1650,8 @@ def cmd_launch(g, a):
         print(f"  {dim('         ')}  OPENAI_API_KEY=local-b70")
         if test.get("state") == "passed":
             print(f"  {OK} answered in {test.get('elapsed_s')}s")
+            if test.get("warning"):
+                print(f"  {WARN} {yellow(test['warning'])}")
         print(f"  {dim('next')}      b70 test {rid} · b70 open {port} · b70 stop {rid}")
     if a.open:
         _open_url(f"http://127.0.0.1:{port}", g, label="engine")
@@ -1963,6 +1965,8 @@ def cmd_test(g, a):
     rate = f"{toks / lat:.1f} tok/s end to end, includes the wait for the first token" if lat else "-"
     print(f"{OK} {bold(rid or 'port ' + str(port))} answered in {lat}s ({toks} tok, {rate})")
     print(f"  {dim('model:')} {out.get('model')}")
+    if out.get("warning"):
+        print(f"  {WARN} {yellow(out['warning'])}")
     print()
     print(out.get("answer", ""))
     if getattr(a, "show_thinking", False) and out.get("reasoning"):

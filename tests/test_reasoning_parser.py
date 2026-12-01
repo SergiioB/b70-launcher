@@ -17,10 +17,10 @@ from b70launcher import builders, catalog
 
 LauncherStateCase = support_env.LauncherStateCase
 
-# (model, kind, parser): the five shipped vLLM container recipes
+# (model, kind, parser): the shipped vLLM container recipes whose image is known
+# to register the parser (vllm/vllm-openai-xpu:v0.31.0 has qwen3 and nemotron_v3)
 SHIPPED = (
     ("qwen36-35b", "vllm-mtp", "qwen3"),
-    ("qwen36-27b-ar", "vllm-autoround", "qwen3"),
     ("qwen38-27b-fp8-tp2", "vllm-tp2", "qwen3"),
     ("nemotron-35", "vllm-dflash", "nemotron_v3"),
     ("nemotron-35-bolt-74b", "vllm-tp2", "nemotron_v3"),
@@ -69,6 +69,13 @@ class TestShippedRecipes(LauncherStateCase):
                 ver = catalog.find_model(model_id)["recipes"]["vllm"]["recipe_ver"]
                 self.assertGreaterEqual(catalog._ver_key(ver), catalog._ver_key("2026-12-01"))
 
+    def test_a_parser_is_not_guessed_for_an_image_nobody_checked(self):
+        """qwen36-27b-ar runs intel/llm-scaler-vllm:0.26.0-b2: an unregistered parser
+        name would stop vllm serve at startup, which is worse than leaked reasoning."""
+        recipe = catalog.find_model("qwen36-27b-ar")["recipes"]["vllm"]
+        self.assertNotIn("reasoning_parser", recipe)
+        self.assertNotIn("--reasoning-parser", words(build("qwen36-27b-ar")))
+
     def test_vllm_native_keeps_the_flag_it_already_passes(self):
         for model_id in ("inkling2-mini", "caveling-2-mini"):
             with self.subTest(model=model_id):
@@ -77,6 +84,17 @@ class TestShippedRecipes(LauncherStateCase):
                 flags = recipe["fixed_flags"]
                 self.assertEqual(flags.count("--reasoning-parser"), 1)
                 self.assertEqual(flags[flags.index("--reasoning-parser") + 1], "inkling")
+
+
+class TestNativeHonoursTheField(LauncherStateCase):
+    def test_native_adds_the_recipe_parser_unless_its_flags_carry_one(self):
+        recipe = catalog.find_model("inkling2-mini")["recipes"]["vllm"]
+        bare = [f for i, f in enumerate(recipe["fixed_flags"])
+                if f != "--reasoning-parser" and (i == 0 or recipe["fixed_flags"][i - 1] != "--reasoning-parser")]
+        with mock.patch.dict(recipe, {"fixed_flags": bare, "reasoning_parser": "inkling"}):
+            self.assertEqual(values(build("inkling2-mini")), ["inkling"])
+        with mock.patch.dict(recipe, {"reasoning_parser": "other"}):
+            self.assertEqual(values(build("inkling2-mini")), ["inkling"])  # fixed_flags win, no duplicate
 
 
 class TestBuilderFlag(LauncherStateCase):

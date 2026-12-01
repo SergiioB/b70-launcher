@@ -1106,8 +1106,7 @@
               "config.json"
             ]
           },
-          "recipe_ver": "2026-12-01",
-          "reasoning_parser": "qwen3",
+          "recipe_ver": "2026-10-13",
           "ver": "2026-10-07",
           "reasoning_effort_supported": true,
           "reasoning_effort_options": [
