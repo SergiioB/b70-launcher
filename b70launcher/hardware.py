@@ -219,7 +219,10 @@ DESKTOP_HEADROOM_MIB = 1024
 def drives_display(device):
     """Whether this card drives the desktop: a connected DRM connector, or a
     desktop client holding enough VRAM on it (the fallback when the connector
-    status is not readable)."""
+    status is not readable). The preflight publishes it per device as
+    ``drives_display`` so the CLI and the app label exactly what the default skips."""
+    if "drives_display" in device:
+        return bool(device["drives_display"])
     return bool(device.get("is_display")) or \
         (device.get("desktop_vram_mib") or 0) >= DESKTOP_VRAM_BUSY_MIB
 
@@ -245,65 +248,28 @@ def gmu_cap(desktop_mib, total_mib):
     return max(0.50, min(round(cap, 2), 0.95))
 
 
-def display_headroom(recipe, ctx, gpus, devices):
-    """What the desktop reserve costs a launch on a card that drives it.
-
-    ``None`` unless the selection is a single card that drives the desktop
-    (multi-card launches keep the behaviour they had). Otherwise the facts the
-    launcher actually has — no KV-cache formula is invented: the measured
-    desktop VRAM, the card's VRAM, the recipe's own ``gmu`` budget and the
-    capped fraction. ``fits`` is false when the capped budget is below the
-    budget the recipe was tuned for."""
-    devices = devices or []
-    selected = {g for g in (gpus or []) if type(g) is int}
-    if len(selected) != 1:
-        return None
-    display = [(g, devices[g]) for g in sorted(selected)
-               if 0 <= g < len(devices) and drives_display(devices[g])]
-    if not display:
-        return None
-    gpu, dev = display[0]
-    try:
-        recipe_gmu = float((recipe or {}).get("gmu") or 0.90)
-    except (TypeError, ValueError):
-        recipe_gmu = 0.90
-    total = dev.get("vram_total_mib") or 0
-    desk = dev.get("desktop_vram_mib") or 0
-    cap = gmu_cap(desk, total)
-    free = [i for i, other in enumerate(devices)
-            if i not in selected and other.get("b70") and other.get("accessible")
-            and not other.get("busy") and not drives_display(other)]
-    return {"gpu": gpu, "desktop_mib": desk, "total_mib": total, "cap": cap,
-            "budget_mib": cap * total, "recipe_mib": recipe_gmu * total,
-            "recipe_gmu": recipe_gmu, "ctx": ctx,
-            "fits": not total or cap * total >= recipe_gmu * total,
-            "free": free[0] if free else None}
-
-
-def display_headroom_warning(recipe, ctx, gpus, devices):
-    """One sentence for the plan warnings, ``b70`` and the app, shown before a
-    launch on a card that drives the desktop when the reserve leaves less VRAM
-    than the recipe was tuned for: the context may not fit, and here is the
-    free card to use instead.
-
-    ``None`` when the selection is not on a display card, or when the reserve
-    leaves the recipe's own budget intact."""
-    info = display_headroom(recipe, ctx, gpus, devices)
-    if not info or info["fits"]:
-        return None
-    out = (f"GPU {info['gpu']} drives the desktop ({info['desktop_mib']:.0f} MiB desktop VRAM "
-           f"in use): after the reserve only {info['cap']:.2f} of {info['total_mib']:,.0f} MiB "
-           f"({info['budget_mib']:,.0f} MiB) is left for the engine, below this recipe's "
-           f"{info['recipe_gmu']:.2f} budget ({info['recipe_mib']:,.0f} MiB)")
-    if info["ctx"]:
-        out += f", so its {int(info['ctx']):,} context may not fit"
+def display_cap_warning(gpu, device, requested, applied, ctx, devices):
+    """One sentence for a single-card launch whose engine budget was lowered
+    because the card drives the desktop. The numbers are the ones the builder
+    actually used (``requested`` → ``applied`` ``--gpu-memory-utilization``),
+    so only engines that take that budget ever get it. The next step names a
+    free card that does not drive a display, or says what else can be done."""
+    total = (device or {}).get("vram_total_mib") or 0
+    desk = (device or {}).get("desktop_vram_mib") or 0
+    out = (f"GPU {gpu} drives the desktop ({desk:,.0f} MiB desktop VRAM in use): the engine gets "
+           f"{applied:.2f} of {total:,.0f} MiB ({applied * total:,.0f} MiB) instead of the "
+           f"{requested:.2f} ({requested * total:,.0f} MiB) it was tuned for")
+    out += f", so its {int(ctx):,} context may not fit." if ctx else ", so its context may not fit."
+    others = [i for i, d in enumerate(devices or []) if i != gpu and d.get("b70")]
+    free = [i for i in others if devices[i].get("accessible") and not devices[i].get("busy")
+            and not drives_display(devices[i])]
+    if free:
+        out += f" GPU {free[0]} does not drive a display — launch there with -g {free[0]}."
+    elif others:
+        out += (f" GPU {others[0]} is busy or unavailable right now; free it (`b70 status` shows "
+                f"what runs there) and launch with -g {others[0]}, or lower the context with --ctx.")
     else:
-        out += ", so its context may not fit"
-    if info["free"] is not None:
-        out += (f". GPU {info['free']} does not drive a display — launch there with "
-                f"-g {info['free']}.")
-    else:
-        out += ". No other card is free right now — free one and launch there with -g <n>."
+        out += " This is the only B70 here: if the load fails, lower the context with --ctx."
     return out
 
 
@@ -423,6 +389,7 @@ def hardware_preflight(sysfs_root=None, clients=None):
                             "vram_free_mib": vram_free_mib,
                             "is_display": is_display,
                             "desktop_vram_mib": desk_mib,
+                            "drives_display": bool(is_display) or (desk_mib or 0) >= DESKTOP_VRAM_BUSY_MIB,
                             "usable_vram_mib": (vram_free_mib if vram_free_mib is not None else
                                                 (round(vram_total / 1048576 - desk_mib, 1)
                                                  if vram_total else None)),
@@ -439,6 +406,7 @@ def hardware_preflight(sysfs_root=None, clients=None):
         {"render": d["render"], "label": d["label"], "vram_total_mib": d["vram_total_mib"],
          "power_cap_w": d["power_cap_w"], "accessible": d["accessible"], "b70": d["b70"],
          "is_display": d["is_display"], "desktop_vram_mib": d["desktop_vram_mib"],
+         "drives_display": d["drives_display"],
          "usable_vram_mib": d["usable_vram_mib"]}
         for d in devices]}
     blockers = gpu_blockers + docker_blockers

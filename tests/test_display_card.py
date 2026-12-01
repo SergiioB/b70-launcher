@@ -72,6 +72,16 @@ def _devices(display=True, busy1=False):
 INKLING = {"kind": "vllm-native", "gmu": 0.93, "ctx": 106496, "ctx_safe": 90112}
 
 
+def _plan(cfg, devices):
+    """The daemon's dry plan for *cfg* on a machine with *devices*."""
+    with mock.patch.object(hardware, "hardware_preflight", return_value={"devices": devices}):
+        return builders.build(dict(cfg, dry_run=True))
+
+
+def _display_warning(plan):
+    return next((w for w in plan.get("warnings") or [] if "drives the desktop" in w), None)
+
+
 def _bld(recipe, cfg=None, devices=None):
     """A plan built from the same facts the daemon has (dry, no artifact)."""
     model = {"id": "m", "name": "M", "recipes": {"vllm": recipe}}
@@ -123,13 +133,22 @@ class TestDefaultCard(LauncherStateCase):
         with mock.patch.object(hardware, "hardware_preflight", return_value=pf):
             plan = builders.build({"model_id": "qwen36-35b", "engine": "llamacpp",
                                    "dry_run": True})
-        warn = next(w for w in plan["warnings"] if "drives the desktop" in w)
-        self.assertIn("5213 MiB", warn)
-        self.assertIn("No other card is free right now", warn)
+        warn = _display_warning(plan)
+        self.assertIn("5,213 MiB", warn)
+        self.assertIn("shares the card with the desktop", warn)   # llama.cpp takes no budget
+        self.assertNotIn("may not fit", warn)
+
+    def test_a_capped_vllm_budget_names_the_busy_card(self):
+        devices = _devices(busy1=True)
+        warn = _display_warning(_plan({"model_id": "qwen36-35b", "engine": "vllm", "gpus": [0]}, devices))
+        self.assertIn("the engine gets 0.81", warn)
+        self.assertIn("instead of the 0.88", warn)                 # the builder's own vllm-mtp budget
+        self.assertIn("GPU 1 is busy or unavailable right now", warn)
 
     def test_no_display_card_means_no_warning(self):
         devices = _devices(display=False)
-        self.assertIsNone(hardware.display_headroom(INKLING, 90112, [0], devices))
+        self.assertIsNone(_display_warning(_plan({"model_id": "inkling2-mini", "engine": "vllm",
+                                                  "gpus": [0]}, devices)))
         self.assertEqual(hardware.default_launch_gpus(devices), [0])
         b, warns = _bld(INKLING, {"gpus": [0]}, devices)
         self.assertFalse(any("drives the desktop" in w for w in warns))
@@ -138,35 +157,58 @@ class TestDefaultCard(LauncherStateCase):
         """A few hundred MiB of desktop VRAM leaves the recipe's own budget."""
         devices = _devices()
         devices[0]["desktop_vram_mib"] = 200.0
-        self.assertIsNone(hardware.display_headroom_warning(INKLING, 90112, [0], devices))
+        warn = _display_warning(_plan({"model_id": "inkling2-mini", "engine": "vllm", "gpus": [0]}, devices))
+        self.assertNotIn("may not fit", warn)                       # cap 0.95 >= recipe 0.93
+
+    def test_a_cap_above_the_builders_own_budget_is_no_alarm(self):
+        """vllm-mtp asks for 0.88; a 2,600 MiB desktop caps at 0.89 — nothing is lowered."""
+        devices = _devices()
+        devices[0]["desktop_vram_mib"] = 2600.0
+        warn = _display_warning(_plan({"model_id": "qwen36-35b", "engine": "vllm", "gpus": [0]}, devices))
+        self.assertNotIn("may not fit", warn)
+        self.assertNotIn("instead of", warn)
+
+    def test_engines_without_a_budget_get_no_budget_numbers(self):
+        for model, engine in (("qwen36-35b", "llamacpp"), ("qwen36-35b", "openvino")):
+            with self.subTest(engine=engine):
+                warn = _display_warning(_plan({"model_id": model, "engine": engine, "gpus": [0]}, _devices()))
+                self.assertIn("shares the card with the desktop", warn)
+                self.assertNotIn("0.9", warn)
+
+    def test_a_single_b70_is_not_told_to_use_another_card(self):
+        one = _devices()[:1]
+        warn = hardware.display_cap_warning(0, one[0], 0.93, 0.81, 90112, one)
+        self.assertIn("This is the only B70 here", warn)
+        self.assertNotIn("-g", warn)
 
 
 class TestDisplayLaunchWarning(LauncherStateCase):
     def test_explicit_display_card_is_kept_and_the_plan_warns(self):
-        b, warns = _bld(INKLING, {"gpus": [0], "ctx": 90112},
-                        _devices())
+        b, _warns = _bld(INKLING, {"gpus": [0], "ctx": 90112}, _devices())
         self.assertEqual(b.gpus, [0])                      # the user's choice stands
         self.assertEqual(b.ctx, 90112)                     # explicit ctx: not touched
         self.assertEqual(b.gmu_cap, 0.81)                  # 1 - (5213 + 1024) / 32656
-        warn = next(w for w in warns if "drives the desktop" in w)
-        self.assertIn("5213 MiB desktop VRAM in use", warn)
-        self.assertIn("0.81", warn)
+        warn = _display_warning(_plan({"model_id": "inkling2-mini", "engine": "vllm",
+                                       "gpus": [0], "ctx": 90112}, _devices()))
+        self.assertIn("5,213 MiB desktop VRAM in use", warn)
+        self.assertIn("the engine gets 0.81", warn)
         self.assertIn("90,112 context may not fit", warn)
         self.assertIn("-g 1", warn)
         self.assertIn("GPU 1 does not drive a display", warn)
 
     def test_non_explicit_context_steps_down_as_documented(self):
-        b, warns = _bld(INKLING, {"gpus": [0]}, _devices())
+        b, _warns = _bld(INKLING, {"gpus": [0]}, _devices())
         self.assertEqual(b.ctx, 90112)                     # ctx_safe
         self.assertEqual(b.ctx_source, "display-card safe preset")
-        warn = next(w for w in warns if "drives the desktop" in w)
+        warn = _display_warning(_plan({"model_id": "inkling2-mini", "engine": "vllm", "gpus": [0]}, _devices()))
         self.assertIn("Context stepped down 106,496 → 90,112.", warn)
 
     def test_explicit_context_above_ctx_safe_is_not_lowered(self):
-        b, warns = _bld(INKLING, {"gpus": [0], "ctx": 106496}, _devices())
+        b, _warns = _bld(INKLING, {"gpus": [0], "ctx": 106496}, _devices())
         self.assertEqual(b.ctx, 106496)
         self.assertEqual(b.ctx_source, "manual override")
-        warn = next(w for w in warns if "drives the desktop" in w)
+        warn = _display_warning(_plan({"model_id": "inkling2-mini", "engine": "vllm",
+                                       "gpus": [0], "ctx": 106496}, _devices()))
         self.assertIn("106,496 context may not fit", warn)
         self.assertIn("-g 1", warn)
 
@@ -184,9 +226,6 @@ class TestMultiCardUnchanged(LauncherStateCase):
                                    "dry_run": True})
         self.assertEqual(plan["gpus"], [0, 1])
         self.assertFalse(any("-g " in w for w in plan["warnings"]))
-        # and the CLI's pre-launch sentence stays quiet for two cards too
-        self.assertIsNone(hardware.display_headroom_warning(
-            {"gmu": 0.85}, 65536, [0, 1], _devices()))
 
 
 class _Client:
@@ -206,9 +245,11 @@ class _Client:
         return {}
 
     def post(self, path, obj=None, timeout=None):
+        if path == "/api/build":  # the CLI asks the daemon's own dry plan
+            return _plan(obj, self.preflight["devices"])
         self.at_post = self.out.getvalue()
         self.posts.append((path, obj))
-        return {"id": "qwen36-35b-llamacpp-8000", "status": "starting"}
+        return {"id": "qwen36-35b-vllm-8000", "status": "starting"}
 
 
 class TestCliWarnsBeforeLaunch(LauncherStateCase):
@@ -216,7 +257,7 @@ class TestCliWarnsBeforeLaunch(LauncherStateCase):
         out = io.StringIO()
         client = _Client(preflight, out)
         args = cli.build_parser().parse_args(
-            ["launch", "qwen36-35b", "-e", "llamacpp", "--no-wait", *extra])
+            ["launch", "qwen36-35b", "-e", "vllm", "--no-wait", *extra])
         with mock.patch.object(cli, "daemon_client", return_value=client), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
             rc = cli.cmd_launch(
@@ -242,8 +283,8 @@ class TestCliWarnsBeforeLaunch(LauncherStateCase):
         self.assertEqual(rc, 0)
         self.assertNotIn("drives the desktop", client.at_post)
         self.assertEqual(client.posts[0][1]["gpus"], [1])   # the default card
-        # nothing to say: the CLI asks the one shared policy
-        self.assertIsNone(cli._display_launch_warning({"gmu": 0.93}, 90112, [1], pf))
+        # nothing to say: the CLI reads the daemon's plan for the free card
+        self.assertIsNone(cli._display_launch_warning(client, "qwen36-35b", "vllm", None, [1]))
 
 
 class TestPickerMarksTheDisplayCard(LauncherStateCase):

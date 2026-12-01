@@ -471,6 +471,7 @@ def _preflight_cards(pf):
             "vram_used_mib": c.get("vram_used_mib"),
             "vram_total_mib": c.get("vram_total_mib"),
             "is_display": bool(c.get("is_display")),
+            "drives_display": bool(c.get("drives_display", c.get("is_display"))),
             "desktop_vram_mib": c.get("desktop_vram_mib"),
         })
     return out
@@ -478,17 +479,27 @@ def _preflight_cards(pf):
 
 def _card_note(card):
     """` · display card (5,213 MiB desktop)` for a card that drives the desktop."""
-    if not card.get("is_display"):
+    if not card.get("drives_display", card.get("is_display")):
         return ""
     desk = card.get("desktop_vram_mib") or 0
     return dim(f" · display card ({desk:,.0f} MiB desktop)" if desk else " · display card")
 
 
-def _display_launch_warning(recipe, ctx, gpus, preflight):
-    """What the plan warns about a launch on a display card, said before the
-    launch starts (same sentence, one implementation: hardware.display_headroom_warning)."""
-    return hardware.display_headroom_warning(
-        recipe, ctx, gpus, (preflight or {}).get("devices") or [])
+def _display_launch_warning(c, model_id, engine, ctx, gpus):
+    """The plan's display-card sentence, said before the launch starts. It
+    comes from the daemon's own dry build, so the numbers are the budget the
+    engine will really get (and engines that take no budget never get one)."""
+    if c is None:
+        return None
+    cfg = {"model_id": model_id, "engine": engine, "gpus": list(gpus or []), "dry_run": True}
+    if ctx:
+        cfg["ctx"] = ctx
+    try:
+        built = c.post("/api/build", cfg, timeout=30)
+    except CliError:
+        return None
+    return next((w for w in built.get("warnings") or []
+                 if "drives the desktop" in w and "may not fit" in w), None)
 
 
 def resolve_rid(client, query, allow_port=True):
@@ -1197,7 +1208,7 @@ def _interactive_launch_opts(st, model, engine, recipe, a, c=None):
                 print(f"  {cyan('[0,1]')} Both GPUs (0,1) · {both_status}{rec_mark}")
         raw_gpu = _ask(f"{bold('gpu')} [{dim(def_gpu_str)}]{bold(':')} ")
         chosen_gpus = parse_gpus(raw_gpu) if raw_gpu else def_gpus
-        display_warn = _display_launch_warning(recipe, a.ctx, chosen_gpus, pf)
+        display_warn = _display_launch_warning(c, model["id"], engine, a.ctx, chosen_gpus)
         if display_warn:
             print(f"  {WARN} {yellow(display_warn)}")
 
@@ -1295,7 +1306,7 @@ def _interactive_confirm(g, c, st, matches, model, engine, recipe, a):
         fix = ("Pick another card with -g, or stop it: b70 stop" if a.gpus
                else "Press o to pick another GPU, or stop it: b70 stop")
         print(f"  {WARN} {yellow('In use by ' + held_by + '.')} {dim(fix)}")
-    display_warn = _display_launch_warning(recipe, ctx, gpus, pf)
+    display_warn = _display_launch_warning(c, model["id"], engine, ctx, gpus)
     if display_warn:
         print(f"  {WARN} {yellow(display_warn)}")
     while True:
@@ -1534,7 +1545,8 @@ def cmd_launch(g, a):
             return 0
         # said before anything starts: a display card leaves less VRAM than the
         # recipe was tuned for, and the free card is named
-        display_warn = _display_launch_warning(recipe, cfg.get("ctx"), gpus, st.get("preflight"))
+        display_warn = None if attached is not None else _display_launch_warning(
+            c, cfg["model_id"], cfg["engine"], cfg.get("ctx"), gpus)
         if display_warn:
             print(f"  {WARN} {yellow(display_warn)}", file=sys.stderr if g.json else sys.stdout)
 

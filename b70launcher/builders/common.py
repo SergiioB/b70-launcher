@@ -263,6 +263,7 @@ def gmu_str(b, gmu):
     reserve (b.gmu_cap) when the selected GPU drives the desktop."""
     cap = getattr(b, "gmu_cap", None)
     if cap is not None and float(gmu) > cap:
+        b.gmu_capped = (float(gmu), cap)  # requested → applied, for the plan warning
         return f"{cap:.2f}"
     return str(gmu)
 
@@ -387,19 +388,9 @@ class Bld:
                 adjustments.append(f"context stepped down {self.ctx:,} → {safe:,}")
                 self.ctx = safe
                 self.ctx_source = "display-card safe preset"
-            # when the capped budget is below what the recipe was tuned for, the
-            # warning says so and names the free card that does not drive a
-            # display (one sentence, also used by `b70` and the app)
-            fit = hardware.display_headroom_warning(recipe, self.ctx, self.gpus, devices)
-            if fit:
-                step = f"{adjustments[0][0].upper()}{adjustments[0][1:]}" if adjustments else ""
-                warns.append(fit + (f" {step}." if step else ""))
-            else:
-                cards = "; ".join(
-                    f"GPU {g} drives the desktop ({(d.get('desktop_vram_mib') or 0):.0f} MiB "
-                    "desktop VRAM detected)" for g, d in self.display_gpus)
-                warns.append(cards + " — " + " and ".join(
-                    [f"engine VRAM budget capped at {self.gmu_cap:.2f}"] + adjustments) + ".")
+            # whether the cap really lowers this engine's budget is only known once
+            # the builder ran (gmu_str): build() writes the one display sentence
+            self.display_adjustments = adjustments
         # power is advisory only: never applied, only warned against the cap
         watts = recipe.get("power")
         if watts:

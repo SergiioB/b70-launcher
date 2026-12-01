@@ -123,8 +123,21 @@ def _settings(cfg):
     return dict(values, ok=True)
 
 
+def _with_default_gpus(cfg):
+    """An API caller that sends no `gpus` gets the daemon's default card from
+    the preflight that knows which cards this launcher's own engines hold."""
+    if cfg.get('gpus') is not None:
+        return cfg
+    model = catalog.find_model(cfg.get('model_id') or cfg.get('model') or '')
+    recipe = ((model or {}).get('recipes') or {}).get(cfg.get('engine')) if model else None
+    if not recipe:
+        return cfg
+    from .builders import common
+    return dict(cfg, gpus=common.default_gpus(recipe, runtime.preflight()))
+
+
 def _preview(cfg):
-    cfg = dict(cfg, dry_run=True)
+    cfg = _with_default_gpus(dict(cfg, dry_run=True))
     built = builders.build(cfg)
     if not built.get('error'):
         built['harness_line'] = harness.harness_line(cfg, built)
@@ -132,6 +145,7 @@ def _preview(cfg):
 
 
 def _launch(cfg):
+    cfg = _with_default_gpus(cfg)
     built = builders.build(cfg)
     if built.get('error'):
         return built, 400  # build() attaches error_code/title/next step when it knows the cause

@@ -937,6 +937,9 @@ class TestLaunchSummary(unittest.TestCase):
         class Client:
             def get(self, path, timeout=None):
                 return {"alpha-exl3": {"state": "done"}} if path == "/api/downloads" else outer.state
+
+            def post(self, path, obj=None, timeout=None):  # the dry plan: nothing to warn about
+                return {"warnings": []}
         outer = self
         with mock.patch.object(cli, "cmd_download", return_value=0) as dl, \
              mock.patch.object(cli, "_detect_map",
