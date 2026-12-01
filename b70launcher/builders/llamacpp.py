@@ -103,7 +103,7 @@ def build_llamacpp(b):
         host = "0.0.0.0"  # inside the container; only 127.0.0.1 is published
         # the image's own HEALTHCHECK asks localhost:8080: listening anywhere
         # else made every container report "(unhealthy)" while it served
-        listen = int(recipe.get("inner_port", 8080))
+        listen = common.inner_port(recipe, 8080)
         cname = common.cname_for(model["id"], "sycl", b.port)
         tokens = common.run_head(cname) + common.labels_for(cfg, b.port)
         if not IS_WIN:

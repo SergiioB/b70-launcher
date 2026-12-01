@@ -283,7 +283,9 @@ caller passes `cache: "off"`.
 `~` expanded — when it exists and `use_docker` is false, no container is used),
 `kv` (`q8_0`, `q5_0/q4_1`, `q8_0/q4_1`, `f16`; a UI override maps to
 `--cache-type-k/-v`), `kv_options`, `tensor_split`, `split_mode`,
-`offload_tensors` (`-ot`), `draft_model` (host path or bare basename resolved
+`offload_tensors` (`-ot`), `inner_port` (container-side port, Docker only,
+default 8080: the port the llama.cpp server image's own health check asks;
+`127.0.0.1:<port>` is published to it), `draft_model` (host path or bare basename resolved
 through the last scan), `draft_device` (default `SYCL1`), `spec_tokens`,
 `spec_p_min`, `env` (engine settings as `{"NAME": "value"}`; only
 `GGML_SYCL_*` names are accepted, any other name fails the build; passed as
@@ -305,7 +307,8 @@ disables immediate command lists. Every llama.cpp launch gets `-ngl 99`,
 `model_path` (required on disk), `serve_config` (passed as first arg to the
 image entrypoint), `docker_sock` (isolated daemon socket — `exl3_stack` starts
 it via `sudo -n` containerd/dockerd when down and never deletes its state),
-`inner_port` (container-side port, default 8100). Linux only; fp8 KV;
+`inner_port` (container-side port, default 8100; a value that is not a TCP
+port refuses the build). Linux only; fp8 KV;
 `gpu_memory_utilization` 0.90 (<128K ctx) or 0.94 (≥128K). `prefill_options` / caller `prefill`
 (`int8` default, `fp16` max quality). Every `extra_env` entry is passed both as `-e` and as
 `--set env.NAME="value"`, because the serve config's `env:` block overrides `docker -e`.

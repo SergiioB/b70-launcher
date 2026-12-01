@@ -55,7 +55,7 @@ def build_exl3(b):
         warns.append("isolated exl3 dockerd auto-starts on launch (needs passwordless sudo)")
     if dsock:
         warns.extend(data_root_warnings())
-    inner_port = int(recipe.get("inner_port", 8100))
+    inner_port = common.inner_port(recipe, 8100)
     # Context profile dispatch:
     # Explicit user/operator override in cfg or recipe takes precedence and is NEVER silently increased.
     # When no explicit override is given, dispatch by recipe profile:

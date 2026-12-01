@@ -41,7 +41,9 @@ REMOTE_MODEL_FIELDS = ("recommended_engine", "recommendation", "badge", "blurb",
 # mtp_draft_vocab) and host-path keys (model_path, gguf, source_model) never come
 # from the wire: they would let a catalog swap the binary/image, pick the docker
 # socket, append container argv, set engine env or remount host paths. Everything
-# else merges over the local recipe.
+# else merges over the local recipe. `inner_port` only moves the container-side
+# end of the 127.0.0.1 publish and is refused unless it is a TCP port
+# (builders.common.inner_port).
 REMOTE_RECIPE_FIELDS = ("ctx", "ctx_max", "ctx_note", "ctx_safe", "power", "dtype",
                         "kv", "kv_options", "prefill_options", "prefix_caching", "prefix_caching_note",
                         "download", "spec_tokens", "spec_p_min", "speculative",

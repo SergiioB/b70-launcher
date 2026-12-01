@@ -24,6 +24,17 @@ class BuildError(Exception):
     """Reject the launch with a user-readable message."""
 
 
+def inner_port(recipe, default):
+    """The port the server listens on inside its container: the recipe's
+    ``inner_port``, else ``default``. A value that is not a TCP port refuses
+    the build here, instead of failing as an opaque `docker run` error (or a
+    500) later."""
+    value = recipe.get("inner_port", default)
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 65535:
+        raise BuildError(f"The recipe's inner_port {value!r} is not a TCP port (1-65535).")
+    return value
+
+
 def isolation(native, docker_sock, image):
     """Where a launch runs and what it can touch on this PC, in plain words.
 
