@@ -168,12 +168,14 @@ def _launch(cfg):
             return launch_errors.error_body(launch_errors.gpu_no_access(g, device.get('render')), id=built['rid']), 409
         if device.get('busy'):
             with LOCK:
-                owner = next((e['id'] for e in runtime.RUNNING.values()
-                              if e.get('status') in runtime.LIVE_STATES and g in (e.get('gpus') or [])), '')
+                held = next((e for e in runtime.RUNNING.values()
+                             if e.get('status') in runtime.HOLDING_STATES and g in (e.get('gpus') or [])), {})
+                owner = held.get('id', '')
             stop_id = next((f['id'] for f in check.get('foreign') or []
                             if f.get('id') and g in (f.get('gpus') or [])), '')
             return launch_errors.error_body(
                 launch_errors.gpu_busy(g, device.get('busy_by') or '', owner=owner, stop_id=stop_id,
+                                       owner_state=held.get('status') or '',
                                        free_gpus=free, model_id=cfg.get('model_id'), engine=built['engine'],
                                        path=cfg.get('custom_path')), id=built['rid']), 409
     if (not cfg.get('pull') and not built['native'] and not built.get('docker_sock')
@@ -224,7 +226,7 @@ def _harness(cfg):
     with LOCK:
         entry = runtime.RUNNING.get(cfg.get('id', ''))
         if not entry:
-            entry = next((e for e in runtime.RUNNING.values() if e.get('port') == runtime.parse_port(cfg.get('port', 8000))), None)
+            entry = runtime.entry_for_port(runtime.parse_port(cfg.get('port', 8000)))
         entry = dict(entry) if entry else None
     if not entry or entry.get('status') != 'running':
         raise ValueError('Choose a ready server to open a client.')

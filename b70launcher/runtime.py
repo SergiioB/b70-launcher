@@ -23,6 +23,15 @@ PULL_UPDATE_S = 0.25  # min seconds between progress updates of an image pull
 RUNNING = {}
 TRANSIENT_PROCS = []
 LIVE_STATES = frozenset(("starting", "running"))
+# States that still reserve the entry's port and cards until it is proven gone.
+HOLDING_STATES = LIVE_STATES | {"stopping", "stop_failed"}
+# `docker stop --time 5` sends SIGKILL after 5 s, but a GPU container's teardown
+# (driver release, memory unmap) can take far longer than that: bound each docker
+# command by this, then look at what really runs instead of trusting the timeout.
+DOCKER_STOP_S = 60
+# After a docker command failed or timed out, how long to let the container
+# finish exiting before it is called stuck (the daemon goes on without the client).
+STOP_RECHECK_S = 10
 STOP_EVT = threading.Event()
 SERVER = None
 SHUTDOWN = {"started": False}
@@ -119,11 +128,23 @@ def port_free(port):
         return False
 
 
+def entry_for_port(port):
+    """The tracked server that owns ``port`` right now, or None. A live entry
+    wins; a stopped, exited or failed one never answers for a port that has
+    been reused. Call with LOCK held or accept a racy read."""
+    rank = {"running": 0, "starting": 1, "stopping": 2, "stop_failed": 3}
+    owners = [e for e in RUNNING.values() if e.get("port") == port and e.get("status") in rank]
+    return min(owners, key=lambda e: rank[e["status"]], default=None)
+
+
 def _live_entries():
-    """Snapshot of the tracked servers that still hold a port or a card."""
+    """Snapshot of the tracked servers that still hold a port or a card.
+
+    A stopping or stop_failed entry whose process or container is already gone
+    holds nothing: it is reconciled to stopped first, never reported as a blocker."""
+    reconcile_stale_stops()
     with LOCK:
-        return [dict(e) for e in RUNNING.values()
-                if e.get("status") in LIVE_STATES | {"stopping", "stop_failed"}]
+        return [dict(e) for e in RUNNING.values() if e.get("status") in HOLDING_STATES]
 
 
 def port_failure(port, cfg):
@@ -149,7 +170,8 @@ def gpu_failure(gpus, cfg):
         return None
     gpu = next(g for g in gpus if g in (held_by.get("gpus") or []))
     # the preflight named the free cards before this point; here they are not known
-    return launch_errors.gpu_busy(gpu, owner=held_by.get("id"), free_gpus=None,
+    return launch_errors.gpu_busy(gpu, owner=held_by.get("id"), owner_state=held_by.get("status"),
+                                  free_gpus=None,
                                   model_id=cfg.get("model_id") or cfg.get("model"),
                                   engine=cfg.get("engine"), path=cfg.get("custom_path"))
 
@@ -192,8 +214,9 @@ def engine_models(port, timeout=1):
 
 
 def preflight():
-    with LOCK:
-        live = [dict(e) for e in RUNNING.values() if e.get("status") in LIVE_STATES]
+    # an engine being stopped, or that failed to stop, still owns its card (and
+    # must not show up as a foreign workload) until it is proven gone
+    live = _live_entries()
     return hardware.enrich_busy(hardware.hardware_preflight(),
                                 [g for e in live for g in e.get("gpus", [])],
                                 [e["cname"] for e in live if e.get("cname")],
@@ -260,8 +283,7 @@ def launch(cfg, built):
     with LOCK:
         # re-check under the lock: two launches racing for the same port or
         # card both passed the checks above; the loser sees the winner here
-        racers = [e for e in RUNNING.values()
-                  if e.get("status") in LIVE_STATES | {"stopping", "stop_failed"}]
+        racers = [e for e in RUNNING.values() if e.get("status") in HOLDING_STATES]
         if any(e.get("id") == rid for e in racers):
             raise LaunchFailure("already_running", f"{rid} is already starting.",
                                 [f"Follow it: `b70 logs {rid} -f`.", f"Or stop it: `b70 stop {rid}`."],
@@ -566,6 +588,9 @@ def _public(entry):
     # explicit readiness: the endpoint answered /v1/models with model ids.
     # App-open success is tracked separately (client_open), never by "ready".
     out["ready"] = out.get("status") == "running"
+    if out.get("status") in ("stopping", "stop_failed"):
+        # still reserves its port and cards: say how to clear it
+        out["clear_cmd"] = f"b70 stop {out.get('id')}"
     out["load_expected_s"] = expected_load_s(entry)
     out["load_last_s"] = last_load_s(entry)
     out["first_load_note"] = launch_errors.first_load_note(entry.get("kind"))
@@ -579,6 +604,7 @@ def _public(entry):
 
 
 def servers_snapshot():
+    reconcile_stale_stops()
     with LOCK:
         entries = list(RUNNING.values())
         for p in TRANSIENT_PROCS[:]:
@@ -677,8 +703,7 @@ def test_prompt(cfg):
             # a bare port (CLI `b70 ask`, POST /api/test_prompt {"port": …})
             # still resolves to this launcher's server when one owns the port
             try:
-                entry = next((e for e in RUNNING.values()
-                              if e.get("port") == parse_port(cfg.get("port"))), None)
+                entry = entry_for_port(parse_port(cfg.get("port")))
             except ValueError:
                 entry = None
     if entry and entry.get("status") != "running":
@@ -686,8 +711,8 @@ def test_prompt(cfg):
         # /v1/models yet (or whose process already died)
         return {"ok": False, "answer": "", "reasoning": "", "finish_reason": "",
                 "http_status": None, "elapsed_s": 0, "tok_s": None, "id": entry.get("id"),
-                "error": f"Server {entry.get('id')} is {entry.get('status')} "
-                         f"({entry.get('phase') or 'not ready'}); the endpoint is not ready yet."}
+                "error": f"Server {entry.get('id')} is {_state_words(entry)}; "
+                         "the endpoint is not ready yet."}
     port = parse_port(entry["port"] if entry else cfg.get("port", 8000))
     out = {"ok": False, "answer": "", "reasoning": "", "finish_reason": "", "http_status": None,
            "elapsed_s": 0, "tok_s": None, "error": ""}
@@ -909,13 +934,104 @@ def stop_gpu_client(cfg):
              "cid": cid[:12], "pids": sorted({p["pid"] for p in rows})}, 200)
 
 
+def _container_running(cname, sock=""):
+    """True if the container runs, False if it is gone or not running, None
+    when Docker cannot say."""
+    states = docker_containers_status([cname], sock)
+    if states is None:
+        return None
+    return bool((states.get(cname) or {}).get("running"))
+
+
+def _container_gone_within(cname, sock=""):
+    """Poll up to STOP_RECHECK_S for the container to stop running. Returns
+    its last state: False (gone), True (still runs) or None (Docker silent)."""
+    deadline = time.monotonic() + STOP_RECHECK_S
+    while True:
+        running = _container_running(cname, sock)
+        if running is not True or time.monotonic() >= deadline:
+            return running
+        time.sleep(min(.5, max(deadline - time.monotonic(), .05)))
+
+
+def _entry_running(e):
+    """Does the container or process behind a tracked entry still run?
+    True / False, or None when that cannot be told."""
+    if e.get("cname") and not e.get("native"):
+        return _container_running(e["cname"], e.get("docker_sock", ""))
+    proc = e.get("proc")
+    if proc is not None:
+        return proc.poll() is None
+    # no container, no handle, no pid: nothing to look at, so nothing is proven gone
+    return _pid_alive(e["pid"]) if e.get("pid") else None
+
+
+def _state_words(entry):
+    """'starting (loading weights)'; the phase is left out when it only repeats
+    the status or is stale (a stopped entry keeps no 'ready' phase)."""
+    status, phase = entry.get("status"), entry.get("phase")
+    if status in ("stopped", "stopping", "stop_failed", "exited") or not phase or phase == status:
+        return str(status)
+    return f"{status} ({phase})"
+
+
+def _mark_stopped(e, why):
+    """stopped, once: the stop thread and the reconciler may both get here."""
+    with LOCK:
+        if e.get("status") == "stopped":
+            return False
+        e.update(status="stopped", phase="stopped", ended=time.strftime("%Y-%m-%d %H:%M:%S"))
+        e.pop("error", None)
+    from .telemetry import record_usage
+    record_usage(e, why)
+    return True
+
+
+def reconcile_stale_stops():
+    """Mark stopping / stop_failed entries whose container or process is gone
+    as stopped. Such an entry holds no port and no card; leaving it tracked
+    refuses launches for a reason that no longer exists."""
+    with LOCK:
+        stuck = [e for e in RUNNING.values() if e.get("status") in ("stopping", "stop_failed")]
+    changed = False
+    for e in stuck:
+        if _entry_running(e) is False:
+            changed = _mark_stopped(e, "stopped (found gone)") or changed
+    if changed:
+        persist_state()
+
+
+def _stop_container(e):
+    cname, sock = e["cname"], e.get("docker_sock", "")
+    gone = ("No such container", "No such object", "is already in progress")
+    for action in (["stop", "--time", "5", cname], ["rm", cname]):
+        error = ""
+        try:
+            result = subprocess.run(docker_cmd(sock) + action, capture_output=True, text=True,
+                                    timeout=DOCKER_STOP_S)
+            # --rm containers remove themselves right after `stop`
+            if result.returncode and not any(s in result.stderr for s in gone):
+                error = result.stderr.strip() or "Docker refused to stop the container."
+        except subprocess.TimeoutExpired:
+            error = f"`docker {action[0]}` did not finish within {DOCKER_STOP_S} s."
+        except OSError as exc:
+            error = str(exc)
+        if error:
+            # the command's verdict is not the container's: only a container
+            # that still runs (or whose state Docker cannot report) is a failure
+            running = _container_gone_within(cname, sock)
+            if running is not False:
+                raise RuntimeError(error + (" The container is still running." if running else
+                                            " Docker did not say whether it still runs."))
+
+
 def stop_server(rid):
     with LOCK:
         e = RUNNING.get(rid)
         if e:
             if e["status"] == "stopped":
                 return True
-            e["status"] = "stopping"
+            e.update(status="stopping", phase="stopping")
     if not e:
         return stop_foreign(rid)
     try:
@@ -924,13 +1040,7 @@ def stop_server(rid):
             # an image download still running: the client owns it, killing it cancels
             os.killpg(pull.pid, signal.SIGKILL)
         if e.get("cname") and not e.get("native"):
-            gone = ("No such container", "No such object", "is already in progress")
-            for action in (["stop", "--time", "5", e["cname"]], ["rm", e["cname"]]):
-                result = subprocess.run(docker_cmd(e.get("docker_sock", "")) + action,
-                                        capture_output=True, text=True, timeout=15)
-                # --rm containers remove themselves right after `stop`
-                if result.returncode and not any(s in result.stderr for s in gone):
-                    raise RuntimeError(result.stderr.strip() or "Docker refused to stop container.")
+            _stop_container(e)
         proc = e.get("proc")
         if proc and proc.poll() is None:
             os.killpg(proc.pid, signal.SIGTERM)
@@ -946,17 +1056,16 @@ def stop_server(rid):
                 time.sleep(.1)
             if _pid_alive(e["pid"]):
                 os.kill(int(e["pid"]), signal.SIGKILL)
-        with LOCK:
-            e.update(status="stopped", ended=time.strftime("%Y-%m-%d %H:%M:%S"))
-        from .telemetry import record_usage
-        record_usage(e, "stopped by user")
-        persist_state()
-        return True
     except Exception as exc:
-        with LOCK:
-            e.update(status="stop_failed", error=str(exc))
-        persist_state()
-        raise ValueError(f"Stop failed: {exc}") from exc
+        if _entry_running(e) is not False:
+            with LOCK:
+                e.update(status="stop_failed", phase="stop failed", error=str(exc))
+            persist_state()
+            raise ValueError(f"Stop failed: {exc}") from exc
+        # whatever failed on the way, nothing runs any more: it is stopped
+    _mark_stopped(e, "stopped by user")
+    persist_state()
+    return True
 
 
 def adopt_containers():

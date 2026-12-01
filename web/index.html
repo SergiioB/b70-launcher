@@ -1116,6 +1116,8 @@ function renderCookbook(){const m=model(),r=recipe(),mt=match();if(!m||!r)return
 function sessionStatus(e){if(e.status==='running')return['running','Ready','Serving; the endpoint answered /v1/models'];
   if(e.status==='starting')return['starting',e.phase||'Starting','Loading; the endpoint is not accepting requests yet'];
   if(e.status==='exited')return['exited',`Exited${e.exitcode==null?'':' ('+e.exitcode+')'}`,'The engine process ended'];
+  if(e.status==='stopping')return['starting','Stopping','Waiting for the engine to exit; it still holds its port and GPU'];
+  if(e.status==='stop_failed')return['exited','Stop failed',`${e.error||'The engine is still running.'} It still holds its port and GPU; press Stop again (${e.clear_cmd||'b70 stop '+e.id}).`];
   return['',e.status||'',''];}
 /* Honest first-load note per engine kind until this machine has a measured load
    of the recipe. The daemon writes it (b70launcher/launch_errors.py). */

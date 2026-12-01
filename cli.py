@@ -33,6 +33,9 @@ from pathlib import Path
 from b70launcher import launch_errors
 from b70launcher.paths import VERSION as CLI_VERSION
 API_TIMEOUT = 15
+# /api/stop waits for the container to exit: two docker commands of up to 60 s
+# each (runtime.DOCKER_STOP_S) plus the state checks after a timeout.
+STOP_TIMEOUT = 180
 
 # ── styling ──────────────────────────────────────────────────────────────
 
@@ -499,6 +502,14 @@ def default_gpus(recipe, preflight=None):
 
 
 
+def _entry_on_port(entries, port):
+    """The entry that owns ``port`` now: a live one wins over a stopped,
+    exited or failed one left on a port that has been reused."""
+    rank = {"running": 0, "starting": 1, "stopping": 2, "stop_failed": 3}
+    owners = [e for e in entries if e.get("port") == port and e.get("status") in rank]
+    return min(owners, key=lambda e: rank[e["status"]], default=None)
+
+
 def resolve_rid(client, query, allow_port=True):
     """Map a rid / model name / bare port to a tracked server entry."""
     state = client.get("/api/state")
@@ -515,9 +526,9 @@ def resolve_rid(client, query, allow_port=True):
         if e.get("id") == q:
             return e, state
     if allow_port and q.isdigit():
-        for e in running:
-            if e.get("port") == int(q):
-                return e, state
+        owner = _entry_on_port(running, int(q))
+        if owner:
+            return owner, state
     matches = [e for e in running if q.lower() in (e.get("id") or "").lower()
                or q.lower() in (e.get("model") or "").lower()
                or q.lower() in (e.get("model_id") or "").lower()]
@@ -1669,8 +1680,11 @@ def _resolve_stop_target(st, query):
         die("several servers match — pick one",
             hint="active: " + ", ".join(active) + "  (or pass --all)")
     for e in running:
-        if e.get("id") == q or (q.isdigit() and e.get("port") == int(q)):
+        if e.get("id") == q:
             return e["id"]
+    owner = _entry_on_port(running, int(q)) if q.isdigit() else None
+    if owner:
+        return owner["id"]
     q_pid = q[4:] if q.startswith("pid:") else q
     for f in foreign:
         if f.get("id") == q or f.get("cname") == q or (q_pid.isdigit() and f.get("pid") == int(q_pid)):
@@ -1690,13 +1704,24 @@ def _resolve_stop_target(st, query):
     die(f"no server matches {query!r}", hint="active: " + ", ".join(active))
 
 
+def _still_up(c, rid):
+    """True unless the daemon answers and shows ``rid`` gone or stopped."""
+    try:
+        st = c.get("/api/state")
+    except CliError:
+        return True
+    ids = {e["id"] for e in st.get("running", []) if e.get("status") != "stopped"}
+    ids |= {f["id"] for f in ((st.get("preflight") or {}).get("foreign") or []) if f.get("id")}
+    return rid in ids
+
+
 def cmd_stop(g, a):
     c = daemon_client(g)
     st = c.get("/api/state")
     ids = []
     if a.all or not a.rids:
         live = [e["id"] for e in st.get("running", [])
-                if e.get("status") in ("running", "starting")]
+                if e.get("status") in ("running", "starting", "stopping", "stop_failed")]
         foreign_ids = [f["id"] for f in ((st.get("preflight") or {}).get("foreign") or [])
                        if f.get("id") and f["id"] not in live]
         active = live + foreign_ids
@@ -1713,8 +1738,12 @@ def cmd_stop(g, a):
     stopped, failed = [], []
     for rid in ids:
         try:
-            res = c.post("/api/stop", {"id": rid})
+            res = c.post("/api/stop", {"id": rid}, timeout=STOP_TIMEOUT)
             (stopped if res.get("ok") else failed).append(rid)
+        except DaemonDown:
+            # the daemon may still be stopping it after this client gave up:
+            # report what is true now, not that the wait ended
+            (failed if _still_up(c, rid) else stopped).append(rid)
         except CliError:
             failed.append(rid)
     if g.json:
@@ -1775,7 +1804,8 @@ def _status_word(entry):
         return "starting · " + (entry.get("phase") or "loading")
     if status == "exited" and entry.get("error_title"):
         return "exited · " + entry["error_title"]
-    return status + (f" · {entry.get('phase')}" if entry.get("phase") else "")
+    phase = entry.get("phase")
+    return status + (f" · {phase}" if phase and phase != status else "")
 
 
 def _print_status(payload):
@@ -1801,7 +1831,7 @@ def _print_status(payload):
             status = e.get("status", "?")
             word = _status_word(e)
             s_disp = green(word) if status == "running" else \
-                red(word) if status.startswith("exited") else yellow(word)
+                red(word) if status.startswith("exited") or status == "stop_failed" else yellow(word)
             load = fmt_dur(e["load_s"]) if e.get("load_s") else "-"
             toks = m.get("tok_s")
             rows.append([
@@ -1813,6 +1843,15 @@ def _print_status(payload):
         print()
         print(table(rows, ["SERVER", "PORT", "STATUS", "LOAD", "RATE", "REQS", "TOK IN/OUT"],
                     drop=(3, 4)))
+        # an entry that is stopping or could not stop still holds its port and
+        # cards: name what it blocks and the command that clears it
+        for e in running:
+            if e.get("status") in ("stopping", "stop_failed"):
+                holds = f"port {e.get('port')}" + "".join(f", GPU {g}" for g in e.get("gpus") or [])
+                why = ("could not be stopped and still runs" if e["status"] == "stop_failed"
+                       else "is being stopped and has not exited yet")
+                print(f"  {yellow('blocks ' + holds)}: {e['id']} {why} — "
+                      f"{bold(e.get('clear_cmd') or 'b70 stop ' + e['id'])}")
 
     if foreign:
         f_rows = []
@@ -1942,7 +1981,8 @@ def cmd_test(g, a):
     try:
         out = spin_while(
             f"{rid or 'port ' + str(port)} thinking",
-            lambda: c.post("/api/test_prompt", {"port": port, "prompt": prompt},
+            lambda: c.post("/api/test_prompt",
+                           {"port": port, "prompt": prompt, **({"id": rid} if rid else {})},
                            timeout=130))
     except CliError as exc:
         die(str(exc), hint=None if rid else
