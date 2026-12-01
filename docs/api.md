@@ -20,7 +20,7 @@ points, not implementation:
 | `scan.py` | disk scan, artifact detection/quant pinning, context resolution |
 | `hardware.py` | GPU preflight (device list, per-kind blockers, busy attribution), power/VRAM probes |
 | `launch_errors.py` | why a launch failed: one `LaunchFailure` per cause (code, title, message, next steps). Docker, port and GPU checks, engine-log classification, load-timeout wording, image-pull progress. `cli.py` and `web/index.html` render its fields and classify nothing themselves |
-| `images.py` | engine-image facts: the compressed size from the registry manifest (anonymous token, linux/amd64 layers, cached per image, a hung or failed probe remembered too), the estimate unpacked, the free space of the store that would receive it (`docker info --format {{.DockerRootDir}}` on that socket), whether the same digest already sits in the main Docker store (an image the isolated daemon can copy instead of downloading), and the content identity of a copy (`RootFS.Layers` + config) plus the `b70-local/…` tag it is given |
+| `images.py` | engine-image facts: the compressed size from the registry manifest (anonymous token, linux/amd64 layers, cached per image, a hung or failed probe remembered too), the estimate unpacked, what a *copy* of the image writes into another store (`disk_cost`: the store type comes from `docker info --format '{{json .DriverStatus}}'` — `io.containerd.snapshotter.v1` or the legacy graphdriver; a legacy store's `Size` *is* the unpacked layers, while on a containerd store the snapshots are read from the Engine API, `GET /images/<ref>/json?manifests=1` over the daemon's unix socket — resolved as the CLI resolves it, `DOCKER_HOST` first and otherwise `docker context inspect` (so a rootless or Docker Desktop current context is that context's daemon, not `/var/run/docker.sock`), and never a `tcp://`/`ssh://`/`npipe://` endpoint; the socket and the store type are one cached record (`daemon_info`), the read is bounded as a whole so a socket that drips bytes cannot stall a request, and `docker image inspect` never prints `Manifests`; an unreadable figure is the estimate, flagged), the free space of the store that would receive it (`docker info --format {{.DockerRootDir}}` on that socket), whether the same digest already sits in the main Docker store (an image the isolated daemon can copy instead of downloading), and the content identity of a copy (`RootFS.Layers` + config) plus the `b70-local/…` tag it is given |
 | `downloads.py` | Hugging Face download plan / confirm / cancel / worker |
 | `builders/` | launch command construction: `common.py`, `ovms.py`, `vllm.py`, `llamacpp.py`, `exl3.py`, `strata.py` |
 | `runtime.py` | server state machine, launch/stop/adopt, snapshots, preflight entry point |
@@ -143,7 +143,9 @@ body, and both clients ask the same question from it (the CLI relaunches with
 and it drops the question on every other outcome so a stale one can never
 relaunch an older recipe later). The
 message carries the measured numbers — `compressed_bytes` and `unpacked_bytes`
-(the second an estimate, about four times the compressed size) plus `free_bytes`,
+(an estimate, about four times the compressed size, for a download; for a copy
+it is what `docker save | docker load` will write, measured by Docker itself)
+plus `free_bytes`,
 `after_bytes`, `floor_bytes` and `store` for the disk that would receive it —
 and says the size is unknown when the registry cannot be asked (`images.size()`
 answers from a cache and waits at most ~3.5 s for the registry, in a background
@@ -152,9 +154,25 @@ main Docker store: an image the isolated EXL3 daemon cannot see is never called
 "not on this computer"; with `pull: true` it is copied (`docker save | docker
 load`) instead of downloaded, and the entry's `pull` block shows
 `mode: "copy"`, `source` (the socket it came from) and the same `pct`/`detail`
-progress. A pull or copy whose estimate would leave the store under 10 GiB or
+progress. `unpacked_bytes` for a copy is the unpacked size, never the source
+daemon's `Size`: with the containerd image store that field is the compressed
+content only (7.78 GB for an EXL3 image whose copy writes 22.3 GiB). The
+store type is read from `docker info`'s `DriverStatus`, and on the containerd
+store the figure comes from the Engine API (`GET
+/images/<ref>/json?manifests=1` on the daemon's unix socket,
+`Manifests[].ImageData.Size.Unpacked`) — the CLI never prints `Manifests`,
+whatever the store is. When that cannot be read (no socket, a remote
+`DOCKER_HOST`, an API that will not answer) the number is the four-times
+estimate, labelled as one. The `pct` of a copy counts the bytes `docker save`
+streams (the compressed blobs on a containerd source), not the unpacked bytes
+`docker load` writes: the two are different quantities.
+A pull or copy whose estimate would leave the store under 10 GiB or
 under 10% of the disk free is refused with code `disk_low` (the estimate, the
 free space and the shortfall) unless the request sets `pull_anyway: true`.
+When the numbers say it will not fit, `image_not_pulled` carries that in
+`disk_ok: false` and its next steps are the ways to make room (free space,
+move the store) plus the explicit `--pull --pull-anyway` override: a
+question never leads with the command `disk_low` is about to refuse.
 
 A copy is proved before anything runs under it, because `docker save | docker
 load` keeps neither the digest nor the image id: the address in the main store

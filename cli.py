@@ -1462,7 +1462,9 @@ def _pull_cost_line(body):
         return launch_errors.human_bytes(value) if isinstance(value, (int, float)) else ""
 
     if body.get("copy_from") is not None:
-        return size("unpacked_bytes") or "the image"
+        text = size("unpacked_bytes") or "the image"
+        # what the copy writes is a measurement; an estimate says so out loud
+        return text + (" (estimate)" if body.get("estimate") else "")
     text = size("compressed_bytes") or "the image"
     if size("unpacked_bytes"):
         text += f", about {size('unpacked_bytes')} on disk"
@@ -1474,8 +1476,14 @@ def _pull_cost_line(body):
 def _ask_to_pull(body, g):
     """A missing engine image is never pulled behind the user's back: on a
     terminal, show what is missing — the download, the space it takes and the
-    free space where it lands — and ask; scripts need --pull."""
-    if body.get("error_code") != "image_not_pulled" or g.json or not (sys.stdin.isatty() and _TTY):
+    free space where it lands — and ask; scripts need --pull.
+
+    Not asked when ``disk_ok`` is false: the yes relaunches with ``--pull``,
+    which the daemon answers with ``disk_low`` — the question would offer a
+    command the launcher refuses. The failure already carries the ways to make
+    room, and ``--pull-anyway`` is the explicit override."""
+    if (body.get("error_code") != "image_not_pulled" or body.get("disk_ok") is False
+            or g.json or not (sys.stdin.isatty() and _TTY)):
         return False
     _print_failure(body)
     verb = "Copy" if body.get("copy_from") is not None else "Download"

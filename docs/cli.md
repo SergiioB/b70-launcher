@@ -227,12 +227,20 @@ registry cannot be asked), the space it takes unpacked (an estimate, about four
 times the download) and the free space of the Docker store that would receive
 it. When that store is the isolated EXL3 daemon's own and the same pinned
 digest already sits in the main Docker store, the image is copied (`docker save
-| docker load`, shown as `pulling image … copied`) instead of downloaded. That
+| docker load`, shown as `pulling image … copied`) instead of downloaded, and
+the space it needs is what that copy writes — the unpacked layers Docker
+reports for it, not the compressed size a containerd-store source advertises.
+The store type and the unpacked size come from the daemon itself (its `docker
+info` `DriverStatus`, and its Engine API's `?manifests=1` document over the unix
+socket); `docker image inspect` does not carry the figure. When it cannot be
+read the four-times estimate is shown, labelled as one. That
 dockerd is only up during a launch, so when it was not running yet the question
 comes from the entry instead: `b70 launch` shows the same numbers and, on a yes,
 relaunches with `--pull`. A pull or copy that would leave the store under
 10 GiB or under 10% of the disk free is refused with the shortfall named;
-`--pull-anyway` goes ahead anyway.
+`--pull-anyway` goes ahead anyway. When it will not fit, no question is asked
+at all (the yes would only be refused): the failure's next steps are what to
+free or where to move the store, and the override command last.
 
 A copy is proved before anything runs under it: Docker's `save | load` keeps
 neither the digest nor the image id (the main store reports the registry's

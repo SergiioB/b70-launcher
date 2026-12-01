@@ -205,17 +205,24 @@ def image_registry(image):
 
 
 def pull_cost(facts):
-    """What getting the image costs, in sentences: the download, the space it
-    takes unpacked, and what is free where it lands. Empty when nothing could
-    be measured — the caller still says the size is unknown."""
+    """What getting the image costs, in sentences: the download (or the copy),
+    the space it takes unpacked, and what is free where it lands. Empty when
+    nothing could be measured — the caller still says the size is unknown."""
     facts = facts or {}
     out = []
     copy_from = facts.get("copy_from")
     compressed = facts.get("compressed_bytes")
     unpacked = facts.get("unpacked_bytes")
-    if copy_from is not None and unpacked:
-        out.append(f"Copying it into that store takes {human_bytes(unpacked)} "
-                   "(Docker's own size for the image).")
+    if copy_from is not None and unpacked and facts.get("estimate"):
+        out.append(f"Copying it into that store writes about {human_bytes(unpacked)} unpacked "
+                   "(estimate"
+                   + (f": about four times the {human_bytes(compressed)} Docker reports for "
+                      "the image" if compressed else "")
+                   + ").")
+    elif copy_from is not None and unpacked:
+        out.append(f"Copying it into that store writes about {human_bytes(unpacked)} unpacked.")
+    elif copy_from is not None:
+        out.append("Copying it into that store writes an amount of space Docker did not say.")
     elif compressed:
         out.append(f"The download is {human_bytes(compressed)} from "
                    f"{facts.get('registry') or 'the registry'} (the registry's own size for "
@@ -228,13 +235,39 @@ def pull_cost(facts):
         store = facts.get("store") or "Docker's store"
         sentence = f"{store} has {human_bytes(free)} free"
         after = facts.get("after_bytes")
+        floor = facts.get("floor_bytes")
         if after is not None and facts.get("need_bytes"):
             sentence += (f"; afterwards about {human_bytes(after)} would be left" if after >= 0
                          else f"; this needs {human_bytes(-after)} more than it has free")
+            # the question has to say when the answer would be no: the space the
+            # launcher keeps free is the line this would cross
+            if facts.get("ok") is False and floor:
+                sentence += f", under the {human_bytes(floor)} the launcher keeps free"
         out.append(sentence + ".")
     elif facts.get("store"):
         out.append(f"Docker keeps it in {facts['store']} (free space unknown).")
     return out
+
+
+def _space_steps(facts, image, model_id="", engine="", path=None, target_sock="",
+                 override_flag="--pull-anyway"):
+    """The ways out of a store that is too full, most useful first, the override
+    last. Shared by ``disk_low`` and by the question (``image_not_pulled``): when
+    the image does not fit, the honest next step is to make room, never to run a
+    command the launcher is about to refuse."""
+    facts = facts or {}
+    store = facts.get("store") or "Docker's store"
+    steps = [f"Free space on {store}: `b70 storage` lists what the launcher uses, and "
+             "`b70 rm --suggested -y` removes what nothing uses.",
+             "Or move Docker's image store to a larger disk (`data-root` in "
+             "/etc/docker/daemon.json), then restart Docker."]
+    if target_sock:
+        steps[1] = ("Or set \"exl3_data_root\" in settings-override.json to a folder on a larger "
+                    "disk: the isolated daemon keeps its images in <exl3_data_root>-docker.")
+    cmd = launch_cmd(model_id, engine, "--pull", override_flag, path=path)
+    steps.append(f"Or go ahead anyway, accepting the risk: {cmd}" if cmd
+                 else f"Or go ahead anyway with `{override_flag}`.")
+    return steps
 
 
 def image_not_pulled(image, model_id, engine, path=None, facts=None, target_sock="",
@@ -246,26 +279,35 @@ def image_not_pulled(image, model_id, engine, path=None, facts=None, target_sock
     estimate unpacked, the free space of the store that would receive it, and
     ``copy_from`` when the same digest already sits in the main Docker store.
     An image that is on this computer is never called missing: this says where
-    it is and offers the copy instead of the download."""
+    it is and offers the copy instead of the download.
+
+    When ``facts["ok"]`` is false the image does not fit that store as it is,
+    and the same ``--pull`` this question would offer is refused by
+    ``disk_low``. Then the steps are the ways to make room (and the explicit
+    ``--pull-anyway`` override): a next step that the launcher would refuse is
+    not a next step."""
     label = short_image(image)
     cmd = launch_cmd(model_id, engine, "--pull", path=path)
+    fits = (facts or {}).get("ok") is not False
     if (facts or {}).get("copy_from") is not None:
         where = store_label or "the isolated daemon's own image store"
         message = (f"{label} is on this computer, in your main Docker store, but not in {where}, "
                    "which cannot see it. Launching needs it there first; nothing has to be "
                    "downloaded.")
-        steps = [f"Copy it there and launch: {cmd}" if cmd else "Launch again with `--pull`.",
-                 "Or copy it by hand: `docker save "
-                 f"{image} | docker -H unix://{target_sock or '<socket>'} load`.",
-                 "In the app: press Download image and launch."]
+        steps = ([f"Copy it there and launch: {cmd}" if cmd else "Launch again with `--pull`.",
+                  "Or copy it by hand: `docker save "
+                  f"{image} | docker -H unix://{target_sock or '<socket>'} load`.",
+                  "In the app: press Download image and launch."] if fits
+                 else _space_steps(facts, image, model_id, engine, path, target_sock))
     else:
         compressed = (facts or {}).get("compressed_bytes")
         size_text = (f"a one-time {human_bytes(compressed)} download" if compressed
                      else "a one-time download of unknown size")
         message = (f"{label} is not on this computer. Launching needs it first: {size_text} "
                    f"from {image_registry(image)}, the exact pinned version.")
-        steps = [f"Download it and launch: {cmd}" if cmd else "Launch again with `--pull`.",
-                 "In the app: press Download image and launch."]
+        steps = ([f"Download it and launch: {cmd}" if cmd else "Launch again with `--pull`.",
+                  "In the app: press Download image and launch."] if fits
+                 else _space_steps(facts, image, model_id, engine, path, target_sock))
     message = " ".join([message] + pull_cost(facts) + ["Nothing was downloaded."])
     details = {"image": image, "estimate": True}
     details.update({k: v for k, v in (facts or {}).items() if v is not None})
@@ -340,6 +382,8 @@ def disk_low(image, facts, model_id="", engine="", path=None, target_sock="",
     store = facts.get("store") or "Docker's store"
     copying = facts.get("copy_from") is not None
     need_text = (f"about {human_bytes(need)} on disk" if need else "more space than it has")
+    if need and facts.get("estimate"):
+        need_text += " (estimate)"
     compressed = facts.get("compressed_bytes")
     message = (f"Not enough room for {short_image(image)}: getting it needs {need_text}"
                + (f" (a {human_bytes(compressed)} download)" if compressed and not copying else "")
@@ -349,16 +393,8 @@ def disk_low(image, facts, model_id="", engine="", path=None, target_sock="",
                   f"Afterwards {human_bytes(after)} would be left, under the "
                   f"{human_bytes(floor)} the launcher keeps free.")
                + " Nothing was downloaded.")
-    steps = [f"Free space on {store}: `b70 storage` lists what the launcher uses, and "
-             "`b70 rm --suggested -y` removes what nothing uses.",
-             "Or move Docker's image store to a larger disk (`data-root` in "
-             "/etc/docker/daemon.json), then restart Docker."]
-    if target_sock:
-        steps[1] = ("Or set \"exl3_data_root\" in settings-override.json to a folder on a larger "
-                    "disk: the isolated daemon keeps its images in <exl3_data_root>-docker.")
-    cmd = launch_cmd(model_id, engine, "--pull", override_flag, path=path)
-    steps.append(f"Or go ahead anyway, accepting the risk: {cmd}" if cmd else
-                 f"Or go ahead anyway with `{override_flag}`.")
+    steps = _space_steps(facts, image, model_id, engine, path, target_sock,
+                         override_flag=override_flag)
     details = {"image": image, "estimate": True}
     details.update({k: v for k, v in facts.items() if v is not None})
     return LaunchFailure("disk_low", message, steps, **details)

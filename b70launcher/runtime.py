@@ -440,17 +440,18 @@ def _isolated_root(sock):
     return root + "-docker"
 
 
-def image_facts(image, sock="", copy_from=None, wait=None, local_size=None):
+def image_facts(image, sock="", copy=None, wait=None):
     """Sizes and free space for one engine image, for a message.
 
-    Never raises and never parks a caller on the registry: the compressed size
-    comes from `images` (cached, asked in a background thread), the free space
-    from the store that would receive the image on this socket.
+    ``copy`` is what ``images.copy_source()`` found in the main Docker store,
+    and it carries what the copy itself will write (the unpacked size, measured
+    by Docker). Never raises and never parks a caller on the registry: the
+    compressed size comes from `images` (cached, asked in a background thread),
+    the free space from the store that would receive the image on this socket.
     """
     try:
-        return images.plan(image, sock, copy_from=copy_from,
-                           fallback_root=_isolated_root(sock), wait=wait,
-                           local_size=local_size)
+        return images.plan(image, sock, copy=copy,
+                           fallback_root=_isolated_root(sock), wait=wait)
     except Exception:  # noqa: BLE001 — a message without numbers still gets written
         return None
 
@@ -650,8 +651,10 @@ def _copy_image(entry, image, src_sock, free_gb=None):
                     if entry["status"] == "starting":
                         entry["pull"].update(pct=pct, detail=detail)
 
-            # 1 MiB chunks: `save` streams a tar, so counting bytes gives an
-            # honest percentage against Docker's own size for the image
+            # 1 MiB chunks: `save` streams what the source store exports — the
+            # compressed blobs on a containerd store, the layer tars on a legacy
+            # one — so the percentage counts that stream, not the unpacked bytes
+            # the copy is about to write (see `images.disk_cost` for those)
             for chunk in iter(lambda: save.stdout.read1(1 << 20), b""):
                 try:
                     load.stdin.write(chunk)
@@ -960,7 +963,7 @@ def image_gate(built, model_id="", engine="", path=None):
     copy = images.copy_source(image, sock)
     copy_from = copy["socket"] if copy else None
     _require_pinned(image, sock, copy_from, model_id, engine, path)
-    facts = image_facts(image, sock, copy_from, local_size=(copy or {}).get("size_bytes"))
+    facts = image_facts(image, sock, copy)
     label = (f"the isolated daemon's own image store ({facts.get('store')})"
              if copy_from is not None and (facts or {}).get("store") else "")
     return launch_errors.image_not_pulled(image, model_id, engine, path=path, facts=facts,
@@ -991,7 +994,7 @@ def _ensure_image(entry, built):
     copy = images.copy_source(image, sock)
     copy_from = copy["socket"] if copy else None
     _require_pinned(image, sock, copy_from, model_id, engine, cfg.get("custom_path"))
-    facts = image_facts(image, sock, copy_from, local_size=(copy or {}).get("size_bytes"))
+    facts = image_facts(image, sock, copy)
     if not cfg.get("pull"):
         raise image_gate(built, model_id, engine, path=cfg.get("custom_path"))
     if facts and facts.get("known") and not facts.get("ok") and not cfg.get("pull_anyway"):
