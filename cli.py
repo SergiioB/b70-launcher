@@ -1124,6 +1124,15 @@ def _interactive_launch_opts(st, model, engine, recipe, a, c=None):
     return st
 
 
+def _print_isolation(iso, prefix):
+    """One line on where the engine runs; yellow when nothing separates it from the host."""
+    if not iso:
+        return
+    paint = yellow if iso.get("where") == "host" else green
+    print(f"{prefix}{paint(iso.get('summary', ''))}")
+    print(dim(wrap(iso.get("detail", ""), " " * len(prefix))))
+
+
 def _print_plan(out, a):
     """Render a dry-run launch plan."""
     print(bold("  launch plan (dry run — nothing started)"))
@@ -1135,6 +1144,7 @@ def _print_plan(out, a):
     print(f"    endpoint  {cyan(endpoint)}")
     if out.get("ctx"):
         print(f"    ctx       {out['ctx']:,}")
+    _print_isolation(out.get("isolation"), "    runs      ")
     for w in out.get("warnings") or []:
         print(f"    {WARN} {yellow(w)}")
     if out.get("env"):
@@ -1322,6 +1332,7 @@ def cmd_launch(g, a):
         ctx_disp = human_ctx(cfg["ctx"]) if cfg.get("ctx") else "recipe default"
         print(f"  {dim('model')} {model_disp} · {cfg['engine']} · ctx {ctx_disp}"
               f" · gpu{','.join(map(str, gpus))}")
+        _print_isolation(out.get("isolation"), "  runs  ")
         if out.get("harness_line"):
             print(f"  {dim('client:')} {out['harness_line']}")
 

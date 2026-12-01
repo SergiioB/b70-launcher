@@ -882,7 +882,8 @@ function renderSelection(){renderLibrary();const m=model(),r=recipe();
     validatedCtx(r)?`<span class="fact"><b>Validated ctx</b> ${fmt(validatedCtx(r))}</span>`:'',
     `<span class="fact"><b>GPUs</b> ${gpuCount(r)}${r.tp>1?' · tensor parallel':gpuCount(r)>1?' · split by layer':''}</span>`,
     r.download?.quant?`<span class="fact"><b>Quant</b> ${esc(shortQuant(r.download.quant))}</span>`:'',
-  ].filter(Boolean).join('');
+    '<span class="fact" id="runs-fact" hidden></span>'
+  ].filter(Boolean).join('');renderRuns();
   renderContext();renderKv();renderPrefill();renderCache();renderMtp();renderVision();renderGpus();renderClients();renderAvailability();renderCookbook();}
 
 function renderContext(){const r=recipe(),mt=match();if(!r)return;
@@ -1059,7 +1060,8 @@ function renderCookbook(){const m=model(),r=recipe(),mt=match();if(!m||!r)return
   const reqPairs=[['Weights',dl.name||r.gguf||r.model_path||r.source_model],['Quantization',dl.quant],
     ['Size on disk',mt?.size_mib?mib(mt.size_mib):null],['GPUs',`${gpuCount(r)}${r.tp===2?' (tensor parallel)':''}`],
     ['Power hint',r.power?`~${r.power} W (advisory)`:null],
-    ['Runtime',S.plan?.effective_binary||r.image||'native binary'],['Engine',engineLabel(S.engine)]];
+    ['Runtime',S.plan?.effective_binary||r.image||'native binary'],['Engine',engineLabel(S.engine)],
+    ['Where it runs',S.plan?.isolation?`${S.plan.isolation.summary}. ${S.plan.isolation.detail}`:null]];
   const valPairs=[['Validated context',validatedCtx(r)?fmt(validatedCtx(r)):null],
     ['Recipe context',r.ctx?fmt(r.ctx):null],['Context ceiling',r.ctx_max?fmt(r.ctx_max):null],
     ['Context note',r.ctx_note],['KV options',Array.isArray(r.kv_options)?r.kv_options.join(', '):null],
@@ -1370,7 +1372,8 @@ function renderAction(){const r=recipe();const button=$('primary');
       status='Selected card is in use';}
     else if(S.plan?.error){text='Launch blocked';status=S.plan.error;button.disabled=true;}
     else{text='Launch recipe';S.action='launch';
-      status=`GPU ${selected.join(' + ')} · ${fmt(S.plan?.ctx ?? Number($('context').value))} ctx · port ${$('port').value}`;}}
+      status=`GPU ${selected.join(' + ')} · ${fmt(S.plan?.ctx ?? Number($('context').value))} ctx · port ${$('port').value}${
+        S.plan?.isolation?.where==='host'?' · runs directly on this PC, not in a container':''}`;}}
   button.textContent=S.request?'Working…':text;
   $('launch-status').textContent=status;
   const ready=Boolean(r)&&Boolean(match()?.detected||currentSession());
@@ -1379,11 +1382,14 @@ function renderAction(){const r=recipe();const button=$('primary');
   $('advanced-summary').textContent=r?`· port ${$('port').value} · KV ${$('kv').value||'auto'} · prefix cache ${$('cache').value||'on'}${$('vision-field').hidden?'':` · vision ${$('vision').checked?'on':'off'}`}`:'';
   renderSession();}
 
+function renderRuns(){const el=$('runs-fact'),iso=S.plan?.isolation;if(!el)return;el.hidden=!iso;if(!iso)return;
+  el.className=`fact${iso.where==='host'?' warning':''}`;el.title=iso.detail;
+  el.innerHTML=`<b>Runs</b> ${iso.where==='host'?'on this PC · no container':'in a container'}`;}
 async function refreshPlan(){if(!S.model)return;const seq=S.selection;
   try{const plan=await api('/api/build',cfg());if(seq!==S.selection)return;S.plan=plan;
     const w=$('plan-warnings');if(w)w.textContent=[...(plan.warnings||[]),plan.error||''].filter(Boolean).join('\n');
     const cc=$('cookbook-cmd');if(cc)cc.textContent=plan.cmd||plan.error||'No command yet.';
-    renderAvailability();renderAction();}
+    renderRuns();renderAvailability();renderAction();}
   catch(e){if(seq===S.selection)error('action-error',e.message);}}
 async function refreshScan(){S.scan=await api('/api/scan');S.sig.library='';renderLibrary();renderHardware();renderAction();}
 async function poll(){if(S.polled)return;S.polled=true;

@@ -383,8 +383,14 @@ is kept as an alias.
  "endpoint", "served_name", "model_name", "engine", "kind", "rid", "gpus",
  "ctx", "ctx_source", "quant", "variant", "found_name", "custom", "recipe_ver",
  "detected", "detected_path", "native", "effective_binary", "image_hint",
- "artifact_mib", "harness_line"}
+ "isolation", "artifact_mib", "harness_line"}
 ```
+
+`isolation` is `{"where": "container"|"host", "summary", "detail"}`: one
+plain sentence on where the engine runs and what it can touch. Containers
+separate the user-space stack (Python, oneAPI, Level Zero); the kernel and GPU
+driver are always the host's. The real-launch response
+(`{"id", "status", "harness_line", "isolation"}`) carries it too.
 
 or `{"error", "warnings"}` (unknown model+engine, unknown recipe kind, or a
 rogue `models_dir`). `effective_binary` is the

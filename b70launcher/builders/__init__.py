@@ -178,6 +178,7 @@ def build(cfg):
             return {"error": f"unknown recipe kind {recipe.get('kind')}", "warnings": warns}
         out = builder(b)
         tokens = out["tokens"]
+        image = out.get("effective_binary") or recipe.get("image", "")
         return {
             "cmd": common.pretty(tokens), "tokens": tokens,
             "env": out.get("env") or {}, "warnings": warns,
@@ -193,7 +194,8 @@ def build(cfg):
             "recipe_ver": catalog.local_recipe_ver(model["id"], engine),
             "detected": bool(det), "detected_path": (det or {}).get("path"),
             "native": bool(out.get("native")),
-            "effective_binary": out.get("effective_binary") or recipe.get("image", ""),
+            "effective_binary": image,
+            "isolation": common.isolation(bool(out.get("native")), out.get("docker_sock", ""), image),
             "image_hint": out.get("image_hint") or "",
             "artifact_mib": round(artifact_mib, 1) if artifact_mib else None,
         }
