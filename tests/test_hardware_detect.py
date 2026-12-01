@@ -15,6 +15,8 @@ except ImportError:
 
 from b70launcher import hardware
 
+fake_host = support_env.fake_host
+
 TMP = support_env.TMPROOT
 LauncherStateCase = support_env.LauncherStateCase
 write_file = support_env.write_file
@@ -42,34 +44,9 @@ def fake_sysfs_drm(root, pci="0000:0a:00.0", render="renderD128", card="card0",
     return root
 
 
-def fake_proc(root, pid, exe, fds, cmdline=None, cgroup="0::/fake.slice\n"):
-    """One fake /proc/<pid>: exe symlink, fd symlinks + fdinfo files."""
-    proc = Path(root) / str(pid)
-    (proc / "fd").mkdir(parents=True)
-    (proc / "fdinfo").mkdir()
-    (proc / "exe").symlink_to("/nonexistent/bin/" + exe)
-    (proc / "cmdline").write_bytes(
-        cmdline if cmdline is not None else exe.encode() + b"\0")
-    (proc / "cgroup").write_text(cgroup)
-    for num, target, fdinfo in fds:
-        (proc / "fd" / str(num)).symlink_to(target)
-        (proc / "fdinfo" / str(num)).write_text(fdinfo)
-    return proc
-
-
-def fdinfo(cid="", vram_total_kib=None, vram_res_kib=None):
-    lines = ["pos:\t0", "flags:\t02100002", "mnt_id:\t29", "ino:\t100"]
-    if cid:
-        lines.append(f"drm-client-id:\t{cid}")
-    lines.append("drm-pdev:\t0000:0a:00.0")
-    if vram_total_kib is not None:
-        lines.append(f"drm-total-vram0:\t{vram_total_kib}")
-    if vram_res_kib is not None:
-        lines.append(f"drm-resident-vram0:\t{vram_res_kib}")
-    return "\n".join(lines) + "\n"
-
-
-RENDER_FD = lambda cid="", **kw: (3, "/dev/dri/renderD128", fdinfo(cid, **kw))
+fake_proc = fake_host.add_process
+fdinfo = fake_host.fdinfo
+RENDER_FD = fake_host.render_fd
 
 
 def add_connector(root, card, conn, status):

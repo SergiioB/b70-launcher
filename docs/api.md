@@ -622,7 +622,12 @@ boundary. `false` for an unknown or already finished id.
 `docker stop --time 5` then `docker rm` on the recipe's socket, each bounded by
 60 s (`runtime.DOCKER_STOP_S`: a GPU container's teardown can outlast `--time`);
 "No such container" is tolerated. Native processes: `SIGTERM` to the
-process group (or the adopted PID), `SIGKILL` after ~5 s. A command that fails
+process group (or the adopted PID), `SIGKILL` after ~5 s; then the group gets up
+to 5 s (`runtime.STOP_GROUP_S`) to empty (a child such as `VLLM::EngineCore` can
+outlive its leader) and whatever is left is `SIGKILL`ed. A leader this launcher
+spawned that already died on its own still has its group stopped the same way,
+as long as no new process holds its number (an engine adopted after a restart
+whose pid is gone is marked stopped; a child it left shows as a foreign process). A command that fails
 or times out is not the verdict: the container or process is looked at again
 (up to 10 s for a container still exiting), and only one that really still runs
 ends as `stop_failed`; one that is gone is `stopped`. The request therefore can
@@ -667,7 +672,7 @@ kill), `403` a desktop/compositor client (`desktop` flag or the desktop
 allow-list — stopping it would take the session down), `403` the PID is owned
 by another uid (`os.stat("/proc/<pid>").st_uid` must equal the daemon's, with a
 hint to stop its container instead when it runs in one), `409` the target is
-a launcher-managed server (`/api/stop` owns those), `400` malformed body.
+a launcher-managed server or a descendant of one (`/api/stop` owns those), `400` malformed body.
 Processes get `SIGTERM` only — never an immediate `SIGKILL`; containers get
 `docker stop -t 10 <container>` on the Docker socket that manages them. The
 endpoint re-probes `gpu_clients()` on every call, so a target that exited or

@@ -40,6 +40,7 @@ STOP_RECHECK_S = 10
 # it on every poll and the CLI gives up after 15 s, so a Docker that does not
 # answer must cost seconds, and leaves the entry blocking.
 STALE_CHECK_S = 3
+STOP_GROUP_S = 5   # a stopped engine's children get this long to exit before SIGKILL
 STOP_EVT = threading.Event()
 SERVER = None
 SHUTDOWN = {"started": False}
@@ -1041,6 +1042,7 @@ def _start(entry, built):
                     raise _spawn_failure(exc, built["tokens"]) from exc
             entry["pid"] = entry["proc"].pid
             entry["phase"] = "loading weights"
+        hardware.invalidate_clients()
         persist_state()
     except LaunchFailure as failure:
         _mark_failed(entry, failure)
@@ -1282,7 +1284,7 @@ def stop_foreign(rid):
     q = str(rid or "").strip()
     if not q:
         return False
-    hardware.CLIENT_CACHE["ts"] = 0
+    hardware.invalidate_clients()
     pf = preflight()
     foreign = pf.get("foreign") or []
     q_pid = q[4:] if q.startswith("pid:") else q
@@ -1307,7 +1309,7 @@ def stop_foreign(rid):
                 time.sleep(.1)
             if _pid_alive(pid):
                 os.kill(pid, signal.SIGKILL)
-        hardware.CLIENT_CACHE["ts"] = 0
+        hardware.invalidate_clients()
         hardware.PREFLIGHT_CACHE["ts"] = 0
         hardware.VRAM_CACHE.clear()
         return True
@@ -1359,7 +1361,7 @@ def stop_gpu_client(cfg):
         raise ValueError('"container" must be a container name or id.')
     gpu_idx = cfg.get("gpu")
     renders = _gpu_render_names(gpu_idx) if gpu_idx is not None else None
-    hardware.CLIENT_CACHE["ts"] = 0
+    hardware.invalidate_clients()
     clients = hardware.gpu_clients()
     on_gpu = [p for p in clients if renders is None or p.get("render") in renders]
     with LOCK:
@@ -1374,7 +1376,7 @@ def stop_gpu_client(cfg):
             return ({"ok": False, "refused": True,
                      "error": f"PID {pid_req} is not a detected GPU client{where} — "
                               "only clients gpu_clients() can see may be stopped."}, 404)
-        if pid_req in owned_pids:
+        if any(hardware.owned_by(p, owned_pids) for p in rows):
             return ({"ok": False, "refused": True,
                      "error": f"PID {pid_req} is a launcher-managed server — use /api/stop."}, 409)
         exe = rows[0].get("name") or rows[0].get("exe") or "?"
@@ -1397,7 +1399,7 @@ def stop_gpu_client(cfg):
             return ({"ok": True, "kind": "process", "pid": pid_req,
                      "note": "process already exited"}, 200)
         os.kill(pid_req, signal.SIGTERM)
-        hardware.CLIENT_CACHE["ts"] = 0
+        hardware.invalidate_clients()
         return ({"ok": True, "kind": "process", "pid": pid_req, "name": exe,
                  "signal": "SIGTERM",
                  "gpus": [i for i, d in enumerate(
@@ -1422,7 +1424,7 @@ def stop_gpu_client(cfg):
                          capture_output=True, text=True, timeout=20)
     if res.returncode and "No such container" not in res.stderr:
         raise ValueError(f"Stop failed: {res.stderr.strip() or 'Docker refused to stop the container.'}")
-    hardware.CLIENT_CACHE["ts"] = 0
+    hardware.invalidate_clients()
     return ({"ok": True, "kind": "container", "container": cname_req,
              "cid": cid[:12], "pids": sorted({p["pid"] for p in rows})}, 200)
 
@@ -1482,6 +1484,7 @@ def _mark_stopped(e, why):
             return False
         e.update(status="stopped", phase="stopped", ended=time.strftime("%Y-%m-%d %H:%M:%S"))
         e.pop("error", None)
+    hardware.invalidate_clients()
     from .telemetry import record_usage
     record_usage(e, why)
     return True
@@ -1539,6 +1542,20 @@ def _stop_container(e):
                                             " Docker did not say whether it still runs."))
 
 
+def _drain_group(pgid):
+    """Return once the engine's process group is empty. The recorded pid leads
+    its group, and a child (``VLLM::EngineCore``) can outlive it still holding
+    the card; SIGKILL for one that ignores the SIGTERM the group got."""
+    deadline = time.monotonic() + STOP_GROUP_S
+    try:
+        while time.monotonic() < deadline:
+            os.killpg(pgid, 0)
+            time.sleep(.1)
+        os.killpg(pgid, signal.SIGKILL)
+    except OSError:   # ProcessLookupError: the group is gone
+        pass
+
+
 def stop_server(rid):
     with LOCK:
         e = RUNNING.get(rid)
@@ -1566,7 +1583,22 @@ def stop_server(rid):
             except subprocess.TimeoutExpired:
                 os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait(timeout=5)
-        elif e.get("native") and _pid_alive(e.get("pid")):
+            _drain_group(proc.pid)
+        elif proc and not os.path.exists(f"/proc/{proc.pid}"):
+            # the leader died on its own (crash, OOM) and a child of it may still
+            # hold the card. Its number cannot lead anyone else's group while
+            # that child is in it (the kernel keeps a pid in use as a pgid); a
+            # live /proc/<pid> would be a new process that took the number, so
+            # the group is signalled only while its leader slot is empty
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            _drain_group(proc.pid)
+        elif not proc and e.get("native") and _pid_alive(e.get("pid")):
+            # adopted after a restart (no Popen): the pid was re-verified then.
+            # An entry that has a Popen whose leader is gone never lands here:
+            # its number may belong to someone else by now
             os.kill(int(e["pid"]), signal.SIGTERM)
             deadline = time.monotonic() + 5
             while _pid_alive(e["pid"]) and time.monotonic() < deadline:
