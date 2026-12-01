@@ -17,7 +17,17 @@ The numbers are measured, not assumed:
   than the user expects;
 * a copy is offered when the same digest already sits in the main Docker
   store: an image `docker images` lists there is invisible to the isolated
-  daemon, and saying "it is not on this computer" would be false.
+  daemon, and saying "it is not on this computer" would be false;
+* what a copy *writes* is the unpacked size, which is not the size the source
+  daemon advertises. On the legacy graphdrivers ``docker image inspect``'s
+  ``Size`` is the unpacked layers; on the containerd image store (the default
+  since Docker 29) the same field is only the compressed content, and the
+  unpacked snapshots are reported per manifest as
+  ``Manifests[].ImageData.Size.Unpacked``. The copy streams compressed blobs
+  (so its progress counts those) but ``docker load`` unpacks them (so the disk
+  check counts the snapshots) — reading one as the other is how a 24 GiB copy
+  gets described as 7.2 GiB. When the unpacked figure cannot be read the plan
+  falls back to the estimate above and every sentence says it is one.
 
 Nothing here raises for a missing network or a Docker that will not answer: a
 caller that only wants a number gets ``None`` and says "unknown". The registry
@@ -333,10 +343,45 @@ def verdict(need_bytes, total, free):
 
 # ---------------------------------------------------------------- local copies
 
+def _int(value):
+    """A JSON number as an int, or None (bools and strings are not sizes)."""
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _inspect_doc(image, sock="", timeout=20):
+    """The whole `docker image inspect` document for exactly this reference, or
+    None when that daemon does not answer or does not hold it.
+
+    One call serves every question about an image's size: which build it is
+    (see :func:`identity`), how much space it takes (`Size`, `Manifests`) and
+    how large the copy of it into another store will be (:func:`disk_cost`)."""
+    try:
+        result = subprocess.run(_docker_cmd(sock) + ["image", "inspect", "--format", "{{json .}}",
+                                                    str(image)],
+                                capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    try:
+        doc = json.loads(result.stdout or "null")
+    except ValueError:
+        return None
+    if isinstance(doc, list):
+        doc = doc[0] if doc else None
+    return doc if isinstance(doc, dict) else None
+
+
 def has_image(image, sock="", timeout=15):
     """``{"id", "size_bytes"}`` when that daemon holds this exact reference,
     else None. A digest-pinned reference matches the digest, so a different
-    build under the same tag is not a copy."""
+    build under the same tag is not a copy.
+
+    ``size_bytes`` is the daemon's own ``Size`` and nothing more: on the
+    containerd image store that is the compressed content, not the space the
+    image takes (see :func:`disk_cost` for that). This is the cheap presence
+    check — a store that can list an image but not describe it still answers
+    here, and says so later (:func:`identity`)."""
     try:
         result = subprocess.run(_docker_cmd(sock) + ["image", "inspect", "--format",
                                                     "{{.Id}} {{.Size}}", str(image)],
@@ -357,19 +402,98 @@ def has_image(image, sock="", timeout=15):
     return {"id": parts[0], "size_bytes": size}
 
 
+def _manifest_unpacked(manifests):
+    """The unpacked snapshot bytes of the image manifests of a containerd-store
+    inspect document.
+
+    Each entry describes one platform manifest. Only the ones that are images
+    *and* present here contribute (``Kind == "image"``, ``Available``): the
+    snapshot size of a manifest this computer has not unpacked is zero, and an
+    attestation manifest has no layers of its own."""
+    total = 0
+    for entry in manifests if isinstance(manifests, list) else []:
+        if not isinstance(entry, dict) or str(entry.get("Kind") or "image") != "image":
+            continue
+        if entry.get("Available") is False:
+            continue
+        data = entry.get("ImageData")
+        size = data.get("Size") if isinstance(data, dict) else None
+        unpacked = _int(size.get("Unpacked")) if isinstance(size, dict) else None
+        if unpacked and unpacked > 0:
+            total += unpacked
+    return total
+
+
+def _unpacked_from_doc(doc):
+    """``(bytes, exact)`` of the space an image takes unpacked, from its own
+    inspect document, or ``(None, False)`` when it does not say.
+
+    Two stores answer the same field differently:
+
+    * legacy graphdrivers (overlay2, …): ``Size`` *is* the unpacked layers, so
+      it is exact;
+    * the containerd image store: ``Size`` is the compressed content only, and
+      the unpacked snapshots live in ``Manifests[].ImageData.Size.Unpacked``.
+      A manifest list carries one per platform, so they are summed — that is
+      what `docker save` exports here.
+
+    Nothing here ever returns the compressed content as the unpacked size.
+    When a containerd-store image has no snapshot figure (its snapshots were
+    pruned) the answer is None, and the caller estimates."""
+    if not isinstance(doc, dict):
+        return None, False
+    content = _int(doc.get("Size"))
+    manifests = doc.get("Manifests")
+    if isinstance(manifests, list) and manifests:
+        unpacked = _manifest_unpacked(manifests)
+        return (unpacked, True) if unpacked else (None, False)
+    if content:
+        return content, True
+    return None, False
+
+
+def disk_cost(image, sock="", timeout=20):
+    """What writing a copy of ``image`` into another Docker store costs on disk:
+    ``{"unpacked_bytes", "exact", "content_bytes"}``.
+
+    ``unpacked_bytes`` is the number the disk check must use — ``docker save |
+    docker load`` unpacks every layer into the receiving store, whatever the
+    source store says the image "is". ``content_bytes`` is what the daemon
+    holds compressed (the bytes the export stream carries, and on a containerd
+    store the same quantity as the registry's compressed size): it is shown
+    only when ``exact`` is false and the estimate needs saying out loud."""
+    doc = _inspect_doc(image, sock, timeout=timeout)
+    content = _int((doc or {}).get("Size"))
+    found, exact = _unpacked_from_doc(doc)
+    if found is None:
+        return {"unpacked_bytes": unpacked_estimate(content), "exact": False,
+                "content_bytes": content}
+    return {"unpacked_bytes": found, "exact": bool(exact), "content_bytes": content}
+
+
 def copy_source(image, target_sock, main_sock="", timeout=15):
     """The main Docker store an image can be copied from, or None.
 
     ``target_sock`` is the socket the launch will run on; when it is the main
     daemon there is nothing to copy. Otherwise this is the check that keeps an
     isolated daemon from claiming an image is "not on this computer" while
-    ``docker images`` lists it."""
+    ``docker images`` lists it.
+
+    ``unpacked_bytes`` is what the copy will write into the receiving store and
+    ``exact`` says whether Docker measured it (see :func:`disk_cost`);
+    ``size_bytes`` is only the source daemon's own ``Size``."""
     if not target_sock:
         return None
     found = has_image(image, main_sock, timeout=timeout)
     if not found:
         return None
-    return {"socket": main_sock, "id": found.get("id"), "size_bytes": found.get("size_bytes")}
+    # the presence answer stands even when the store cannot describe the image:
+    # the copy then fails on the proof of its content, not on "not on this
+    # computer" (see `runtime._copy_image`)
+    cost = disk_cost(image, main_sock, timeout=timeout)
+    return {"socket": main_sock, "id": found.get("id"),
+            "size_bytes": found.get("size_bytes"),
+            "unpacked_bytes": cost["unpacked_bytes"], "exact": cost["exact"]}
 
 
 # ---------------------------------------------------------------- a verified copy
@@ -421,21 +545,13 @@ def identity(image, sock="", timeout=20):
     That is the only honest way to compare two stores. The image ids differ by
     construction — the main (containerd) store reports the manifest digest, a
     loaded classic-store copy reports its config digest — so equal ids prove
-    nothing and unequal ids prove nothing either."""
-    try:
-        result = subprocess.run(_docker_cmd(sock) + ["image", "inspect", "--format", "{{json .}}",
-                                                     str(image)],
-                                capture_output=True, text=True, timeout=timeout)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if result.returncode != 0:
-        return None
-    try:
-        doc = json.loads(result.stdout or "null")
-    except ValueError:
-        return None
-    if isinstance(doc, list):
-        doc = doc[0] if doc else None
+    nothing and unequal ids prove nothing either.
+
+    ``size`` is the daemon's own ``Size``, which is what the ``docker save``
+    stream of that store carries (the compressed blobs on a containerd store,
+    the layer tars on a legacy one): it is the right denominator for a copy's
+    progress, and the wrong number for its disk cost (see :func:`disk_cost`)."""
+    doc = _inspect_doc(image, sock, timeout=timeout)
     if not isinstance(doc, dict):
         return None
     layers = list(((doc.get("RootFS") or {}).get("Layers")) or [])
@@ -472,26 +588,36 @@ def remove(image, sock="", timeout=60):
 
 # ---------------------------------------------------------------- one plan
 
-def plan(image, sock="", copy_from=None, fallback_root=None, wait=None, local_size=None):
+def plan(image, sock="", copy=None, fallback_root=None, wait=None):
     """What getting ``image`` onto this computer costs, in numbers.
 
-    ``copy_from`` is the socket of the main Docker store that already holds it
-    (see :func:`copy_source`); then nothing is downloaded and the size on disk
-    is Docker's own, exact. Otherwise the compressed size comes from the
-    registry and the unpacked size is the documented estimate.
+    ``copy`` is what :func:`copy_source` found in the main Docker store; then
+    nothing is downloaded and the space it needs is the source image's
+    *unpacked* size — what `docker save | docker load` writes, not what the
+    source daemon advertises as ``Size``. ``exact`` says Docker measured that;
+    when it could not, the number is the documented estimate and ``estimate`` is
+    true. Otherwise the compressed size comes from the registry and the unpacked
+    size is that same estimate.
     """
+    copy_from = (copy or {}).get("socket")
     out = {"image": str(image or ""), "copy_from": copy_from, "compressed_bytes": None,
            "unpacked_bytes": None, "estimate": copy_from is None, "registry": None,
            "store": None, "total_bytes": None, "free_bytes": None, "after_bytes": None,
            "floor_bytes": None, "ok": None, "known": False}
     if copy_from is not None:
-        local_bytes = local_size
-        if not local_bytes:
-            found = has_image(image, copy_from)
-            local_bytes = (found or {}).get("size_bytes")
-        if local_bytes:
-            out["unpacked_bytes"] = local_bytes
-            out["estimate"] = False
+        unpacked = copy.get("unpacked_bytes")
+        exact = bool(copy.get("exact"))
+        content = _int(copy.get("size_bytes"))
+        if not unpacked:
+            # the caller only asked *whether* it is there: read what the copy writes
+            cost = disk_cost(image, copy_from)
+            unpacked, exact = cost["unpacked_bytes"], cost["exact"]
+            content = cost["content_bytes"]
+        out["unpacked_bytes"] = unpacked
+        out["estimate"] = not exact
+        # the compressed content is named only when the unpacked size is an
+        # estimate: on a measured copy there is only one number to show
+        out["compressed_bytes"] = None if exact else content
     else:
         sized = size(image, wait=wait)
         if sized:

@@ -263,10 +263,29 @@ if cmd == "image":
                  int(env("FAKE_IDENTITY_RC")))
         ident = dae["images"][found]
         if "json" in fmt:
-            say(json.dumps({"Id": found, "RepoTags": [n for n, i in dae["tags"].items() if i == found],
-                            "Size": ident["size"],
-                            "RootFS": {"Type": "layers", "Layers": ident["layers"]},
-                            "Config": ident["config"]}) + "\n")
+            doc = {"Id": found, "RepoTags": [n for n, i in dae["tags"].items() if i == found],
+                   "Size": ident["size"],
+                   "RootFS": {"Type": "layers", "Layers": ident["layers"]},
+                   "Config": ident["config"]}
+            if not sock and env("FAKE_CONTAINERD") == "1":
+                # Docker 29's default store: `Size` above is only the compressed
+                # content, and the unpacked snapshots are reported per manifest.
+                # FAKE_AVAILABLE=0 is an image whose snapshots were pruned (it can
+                # still be exported, so nothing here says how big it is unpacked).
+                unpacked = int(env("FAKE_UNPACKED", "0"))
+                if env("FAKE_AVAILABLE", "1") == "1":
+                    manifest = {"ID": found, "Kind": "image", "Available": True,
+                                "Size": {"Content": ident["size"],
+                                         "Total": ident["size"] + unpacked},
+                                "ImageData": {"Platform": {"os": "linux",
+                                                           "architecture": "amd64"},
+                                              "Size": {"Unpacked": unpacked}}}
+                else:
+                    manifest = {"ID": found, "Kind": "image", "Available": False,
+                                "Size": {"Content": ident["size"],
+                                         "Total": ident["size"]}}
+                doc["Manifests"] = [manifest]
+            say(json.dumps(doc) + "\n")
         elif "{{.Size}}" in fmt:
             say(found + " " + str(ident["size"]) + "\n")
         else:
@@ -1042,6 +1061,141 @@ class TestLocalCopy(ImageCase):
 
     def _commands(self, docker, sock):
         return [call.split(" ")[0] for call in self._calls(docker, sock)]
+
+
+# ================ what a copy writes: the unpacked layers, not the compressed ones
+
+class TestTheCopyWritesUnpackedBytes(ImageCase):
+    """A copy's disk cost is the unpacked size, whatever the source store calls
+    the image's size.
+
+    Measured live (Docker 29.1.3, main store = containerd image store, the
+    isolated EXL3 dockerd on classic overlay2):
+
+      ``docker image inspect --format '{{.Size}}'``  7782324675   (compressed content)
+      ``docker image ls`` / ``docker system df -v``       31.8GB   (content + snapshots)
+      so ``docker save | docker load`` writes          ~24 GB    (the unpacked layers)
+
+    The launcher used to read the first number and print it as the copy's cost:
+    7.2 GiB of a 34.5 GiB store, verdict "it fits" — while the copy needs ~24 GB
+    and would leave ~10.5 GB, under the 10% floor of a 214 GB disk."""
+
+    SOCK = "/run/le-images-exl3.sock"
+    COPY = {"FAKE_IMAGE": "1", "FAKE_ISOLATED_IMAGE": "0"}
+    CONTENT = 7782324675                  # what inspect says on a containerd store
+    UNPACKED = 24017675325                # what list says (31.8GB) minus that
+    DISK_TOTAL = 214_000_000_000          # the EXL3 store's disk, in bytes
+    DISK_FREE = int(34.5 * GIB)           # …with 34.5 GiB free
+    FLOOR = 21_400_000_000               # 10% of it: more than 10 GiB
+
+    def _copy(self, **env):
+        """The copy source, read out of a fake Docker whose main store is the
+        one the bug was measured on."""
+        self._fake_docker(**dict(self.COPY, **env))
+        return images.copy_source(self.image, self.SOCK)
+
+    def test_a_containerd_store_source_costs_its_unpacked_layers(self):
+        copy = self._copy(FAKE_SIZE=str(self.CONTENT), FAKE_CONTAINERD="1",
+                          FAKE_UNPACKED=str(self.UNPACKED))
+        self.assertEqual(copy["unpacked_bytes"], self.UNPACKED)
+        self.assertTrue(copy["exact"], "Docker reported the snapshots: that is a measurement")
+        self.assertEqual(copy["size_bytes"], self.CONTENT, "the compressed content is still reported")
+        self._disk(total=self.DISK_TOTAL, free=self.DISK_FREE)
+        facts = images.plan(self.image, self.SOCK, copy=copy, fallback_root=str(TMP / "exl3-docker"))
+        self.assertEqual(facts["need_bytes"], self.UNPACKED)
+        self.assertFalse(facts["estimate"])
+        self.assertEqual(facts["floor_bytes"], self.FLOOR)
+        self.assertEqual(facts["after_bytes"], self.DISK_FREE - self.UNPACKED)
+        self.assertFalse(facts["ok"], "about 24 GB of a 34.5 GiB store leaves under the floor")
+        message = le.image_not_pulled(self.image, "qwen38-27b", "exl3", facts=facts,
+                                      target_sock=self.SOCK).message
+        self.assertIn("writes about " + le.human_bytes(self.UNPACKED), message)
+        self.assertIn("unpacked", message)
+        self.assertIn("under the", message)          # the floor it would cross
+        self.assertNotIn("Docker's own size", message)
+        self.assertNotIn(le.human_bytes(self.CONTENT), message,
+                        "the compressed content was shown as the disk cost")
+
+    def test_a_copy_that_would_cross_the_floor_is_refused_with_the_live_numbers(self):
+        self._disk(total=self.DISK_TOTAL, free=self.DISK_FREE)
+        rid, docker = self._launch(dict(self.COPY, FAKE_SIZE=str(self.CONTENT),
+                                        FAKE_CONTAINERD="1",
+                                        FAKE_UNPACKED=str(self.UNPACKED)),
+                                   sock=self.SOCK, pull=True)
+        entry = _wait(lambda: self._entry(rid).get("error_code") and self._entry(rid))
+        self.assertIsNotNone(entry, "the launch never answered")
+        self.assertEqual(entry["error_code"], "disk_low", entry.get("error"))
+        self.assertEqual(entry["need_bytes"], self.UNPACKED)
+        self.assertFalse(entry["ok"])
+        for word in (le.human_bytes(self.UNPACKED), le.human_bytes(self.DISK_FREE),
+                     le.human_bytes(entry["floor_bytes"])):
+            self.assertIn(word, entry["error"])
+        self.assertNotIn("Docker's own size", entry["error"])
+        self.assertFalse([cmd for cmd in docker.commands() if cmd in ("save", "load", "pull")],
+                         "a refused copy must not stream a byte")
+
+    def test_a_classic_store_source_is_unchanged(self):
+        """overlay2's ``Size`` *is* the unpacked layers, and there is no
+        manifest list: the number stays exact and nothing says "estimate"."""
+        copy = self._copy(FAKE_SIZE=str(24 * GIB))
+        self.assertEqual(copy["unpacked_bytes"], 24 * GIB)
+        self.assertTrue(copy["exact"])
+        self._disk(total=self.DISK_TOTAL, free=60 * GIB)
+        facts = images.plan(self.image, self.SOCK, copy=copy, fallback_root=str(TMP / "exl3-docker"))
+        self.assertEqual(facts["need_bytes"], 24 * GIB)
+        self.assertFalse(facts["estimate"])
+        self.assertTrue(facts["ok"])
+        message = le.image_not_pulled(self.image, "qwen38-27b", "exl3", facts=facts,
+                                      target_sock=self.SOCK).message
+        self.assertIn("writes about 24.0 GiB unpacked", message)
+        self.assertNotIn("estimate", message)
+
+    def test_an_unreadable_unpacked_size_says_it_is_an_estimate(self):
+        """A containerd-store image whose snapshots are gone can still be
+        exported, but no daemon knows how big it is unpacked. Then the number is
+        the documented four-times-compressed estimate — said out loud, never
+        the compressed content passed off as the disk cost."""
+        content = 4 * GIB
+        copy = self._copy(FAKE_SIZE=str(content), FAKE_CONTAINERD="1",
+                          FAKE_AVAILABLE="0")
+        self.assertEqual(copy["unpacked_bytes"], 16 * GIB)
+        self.assertFalse(copy["exact"])
+        self._disk(total=200 * GIB, free=100 * GIB)
+        facts = images.plan(self.image, self.SOCK, copy=copy, fallback_root=str(TMP / "exl3-docker"))
+        self.assertTrue(facts["estimate"])
+        self.assertEqual(facts["need_bytes"], 16 * GIB)
+        self.assertEqual(facts["compressed_bytes"], content)
+        message = le.image_not_pulled(self.image, "qwen38-27b", "exl3", facts=facts,
+                                      target_sock=self.SOCK).message
+        self.assertIn("about 16.0 GiB", message)
+        self.assertIn("estimate", message)
+        self.assertIn("four times the 4.0 GiB", message)
+        self.assertNotIn("Docker's own size", message)
+
+    def test_the_copy_progress_counts_the_stream_not_the_unpacked_size(self):
+        """Two different quantities, one copy: the stream is what `save` exports
+        (the compressed blobs on a containerd store), the disk cost is what
+        `load` unpacks. A percentage against the snapshots would never reach
+        100%."""
+        self._disk(total=self.DISK_TOTAL, free=60 * GIB)
+        copy = self._copy(FAKE_SIZE=str(self.CONTENT), FAKE_CONTAINERD="1",
+                          FAKE_UNPACKED=str(self.UNPACKED))
+        # the disk side of the same fixture: what the copy writes is the snapshots
+        self.assertEqual(images.plan(self.image, self.SOCK, copy=copy)["need_bytes"], self.UNPACKED)
+        streamed = 40 << 20                   # 40 MiB of a 7.2 GiB export
+        rid, _docker = self._launch(dict(self.COPY, FAKE_SIZE=str(self.CONTENT),
+                                         FAKE_CONTAINERD="1",
+                                         FAKE_UNPACKED=str(self.UNPACKED),
+                                         FAKE_SAVE_CHUNKS="40",
+                                         FAKE_SAVE_CHUNK_BYTES=str(1 << 20)),
+                                    sock=self.SOCK, pull=True)
+        entry = self._entry(rid)
+        pull = _wait(lambda: entry.get("pull") if entry.get("pull", {}).get("finished") else None)
+        self.assertIsNotNone(pull, "the copy never finished")
+        self.assertEqual(pull["pct"], round(streamed / self.CONTENT * 100),
+                         "the percentage was counted against the unpacked size")
+        self.assertNotEqual(pull["pct"], round(streamed / self.UNPACKED * 100))
+        self.assertIsNotNone(self._wait_exited(rid), "the engine never ran")
 
 
 # ================================ the consent question, from the CLI and the API

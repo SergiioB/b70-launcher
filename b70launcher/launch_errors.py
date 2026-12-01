@@ -205,17 +205,24 @@ def image_registry(image):
 
 
 def pull_cost(facts):
-    """What getting the image costs, in sentences: the download, the space it
-    takes unpacked, and what is free where it lands. Empty when nothing could
-    be measured — the caller still says the size is unknown."""
+    """What getting the image costs, in sentences: the download (or the copy),
+    the space it takes unpacked, and what is free where it lands. Empty when
+    nothing could be measured — the caller still says the size is unknown."""
     facts = facts or {}
     out = []
     copy_from = facts.get("copy_from")
     compressed = facts.get("compressed_bytes")
     unpacked = facts.get("unpacked_bytes")
-    if copy_from is not None and unpacked:
-        out.append(f"Copying it into that store takes {human_bytes(unpacked)} "
-                   "(Docker's own size for the image).")
+    if copy_from is not None and unpacked and facts.get("estimate"):
+        out.append(f"Copying it into that store writes about {human_bytes(unpacked)} unpacked "
+                   "(estimate"
+                   + (f": about four times the {human_bytes(compressed)} Docker already "
+                      "holds compressed" if compressed else "")
+                   + ").")
+    elif copy_from is not None and unpacked:
+        out.append(f"Copying it into that store writes about {human_bytes(unpacked)} unpacked.")
+    elif copy_from is not None:
+        out.append("Copying it into that store writes an amount of space Docker did not say.")
     elif compressed:
         out.append(f"The download is {human_bytes(compressed)} from "
                    f"{facts.get('registry') or 'the registry'} (the registry's own size for "
@@ -228,9 +235,14 @@ def pull_cost(facts):
         store = facts.get("store") or "Docker's store"
         sentence = f"{store} has {human_bytes(free)} free"
         after = facts.get("after_bytes")
+        floor = facts.get("floor_bytes")
         if after is not None and facts.get("need_bytes"):
             sentence += (f"; afterwards about {human_bytes(after)} would be left" if after >= 0
                          else f"; this needs {human_bytes(-after)} more than it has free")
+            # the question has to say when the answer would be no: the space the
+            # launcher keeps free is the line this would cross
+            if facts.get("ok") is False and floor:
+                sentence += f", under the {human_bytes(floor)} the launcher keeps free"
         out.append(sentence + ".")
     elif facts.get("store"):
         out.append(f"Docker keeps it in {facts['store']} (free space unknown).")
@@ -340,6 +352,8 @@ def disk_low(image, facts, model_id="", engine="", path=None, target_sock="",
     store = facts.get("store") or "Docker's store"
     copying = facts.get("copy_from") is not None
     need_text = (f"about {human_bytes(need)} on disk" if need else "more space than it has")
+    if need and facts.get("estimate"):
+        need_text += " (estimate)"
     compressed = facts.get("compressed_bytes")
     message = (f"Not enough room for {short_image(image)}: getting it needs {need_text}"
                + (f" (a {human_bytes(compressed)} download)" if compressed and not copying else "")

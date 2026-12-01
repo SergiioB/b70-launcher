@@ -1462,7 +1462,9 @@ def _pull_cost_line(body):
         return launch_errors.human_bytes(value) if isinstance(value, (int, float)) else ""
 
     if body.get("copy_from") is not None:
-        return size("unpacked_bytes") or "the image"
+        text = size("unpacked_bytes") or "the image"
+        # what the copy writes is a measurement; an estimate says so out loud
+        return text + (" (estimate)" if body.get("estimate") else "")
     text = size("compressed_bytes") or "the image"
     if size("unpacked_bytes"):
         text += f", about {size('unpacked_bytes')} on disk"
