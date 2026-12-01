@@ -59,6 +59,7 @@ current UI.
   "chips": ["LLM", "Instruct", "~16 GB"],
   "recommended_engine": "exl3",
   "recommendation": "one-paragraph reason",
+  "family": "Qwen3.8-27B",
   "recipes": {"<engine_id>": { ... }}
 }
 ```
@@ -76,6 +77,10 @@ current UI.
   engine/model logo files in that directory are unused).
 - `subtitle` and `tags`: shipped in the catalog and allow-listed for recipe
   updates, but not rendered by the current UI.
+- `family`: the model family the library groups by (and xecores.com shows
+  as one card with a variant list). Rows under a family drop the family prefix
+  from the name. Without it the UI guesses a family from the name. A string;
+  allow-listed for recipe updates. Display only: no `recipe_ver` bump needed.
 
 ## Recipe fields — all engines
 
@@ -102,6 +107,7 @@ current UI.
 | `download` | see below |
 | `draft` | speculative-draft sidecar: `{"path": "<abs dir>"}` or `{"search": "<name fragment>"}` plus an optional `download` block fetched as a second download group |
 | `recipe_ver` | per-recipe version for the update channel (`YYYY-MM-DD` or int) |
+| `why` | one plain sentence (max 80 characters, no engine jargon) on who should pick this variant; shown after the model line in the app, in `b70 show`, and on xecores.com. Display only: no `recipe_ver` bump needed |
 | `recipe_note` | copied into the published manifest as the update notice text |
 | `recipe_recommended` | truthy marks the manifest entry "recommended" |
 

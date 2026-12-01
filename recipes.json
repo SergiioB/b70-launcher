@@ -53,6 +53,7 @@
     {
       "id": "qwen36-35b",
       "name": "Qwen3.6-35B-A3B",
+      "family": "Qwen3.6-35B-A3B",
       "arch": "MoE 35B / 3B active",
       "blurb": "Intel's documented B70 agentic path. Reasoning + tool parsers on.",
       "tags": [
@@ -72,6 +73,7 @@
       "recipes": {
         "openvino": {
           "kind": "ovms",
+          "why": "Intel's own documented setup for this model, one card",
           "kv": "auto",
           "kv_options": [
             "auto"
@@ -109,6 +111,7 @@
         },
         "vllm": {
           "kind": "vllm-mtp",
+          "why": "vLLM with a built-in draft head; long-context check still pending",
           "kv": "fp8",
           "kv_options": [
             "fp8"
@@ -156,6 +159,7 @@
         },
         "llamacpp": {
           "kind": "gguf",
+          "why": "Simplest setup: one GGUF file, 128K context, one card",
           "kv": "q8_0/q4_1",
           "kv_options": [
             "q8_0/q4_1",
@@ -206,6 +210,7 @@
     {
       "id": "qwen38-flashnext",
       "name": "Qwen3.8-Flash-Next",
+      "family": "Qwen3.8-Flash-Next",
       "arch": "180B MoE (37B active)",
       "blurb": "122.2 tok/s on 2\u00d7 Arc Pro B70 with XeStrata (Strata 0.1.45) expert parallelism and native MTP4.",
       "badge": "LEGACY DUAL-CARD (122 TOK/S XESTRATA)",
@@ -226,6 +231,7 @@
       "recipes": {
         "llamacpp": {
           "kind": "gguf-tiered",
+          "why": "Short context only (8K); pick XeStrata for real work",
           "kv": "q8_0/q4_1",
           "kv_options": [
             "q8_0/q4_1",
@@ -308,15 +314,16 @@
         },
         "xestrata": {
           "kind": "xestrata",
+          "why": "Two cards share the experts; 262K native context",
           "kv": "int8",
           "kv_options": [
             "int8"
           ],
           "model_path": "",
-          "ctx": 350000,
+          "ctx": 262144,
           "ctx_max": 350000,
           "ctx_safe": 262144,
-          "ctx_note": "350K YaRN is experimental; accuracy beyond the 262K native window has not been established.",
+          "ctx_note": "262K native default; 350K YaRN is experimental, quality beyond native context is not validated.",
           "power": 180,
           "perf": "Measured timing and answer checks are documented in the cookbook quant comparison; thinking mode and context affect results.",
           "gpus": [
@@ -336,7 +343,7 @@
             ],
             "quant": "IQ3_XXS GGUF (76 GB) + MTP draft"
           },
-          "recipe_ver": "2026-11-12",
+          "recipe_ver": "2026-12-01",
           "ver": "2026-10-18",
           "prefill": "See matched quant comparison in the cookbook",
           "reasoning_effort_supported": true,
@@ -369,6 +376,7 @@
     {
       "id": "qwen38-27b",
       "name": "Qwen3.8-27B",
+      "family": "Qwen3.8-27B",
       "arch": "Dense 27B",
       "blurb": "Long-context dense. llama.cpp serves the full 256K on one B70.",
       "tags": [
@@ -392,6 +400,7 @@
       "recipes": {
         "llamacpp": {
           "kind": "gguf",
+          "why": "Full 256K context on one card, slower than EXL3",
           "kv": "q8_0/q4_1",
           "kv_options": [
             "q8_0/q4_1",
@@ -432,6 +441,7 @@
         },
         "openvino": {
           "kind": "ovms",
+          "why": "Intel INT4 route; long replies can fault, retry if so",
           "kv": "auto",
           "kv_options": [
             "auto"
@@ -472,6 +482,7 @@
         },
         "exl3": {
           "kind": "exl3",
+          "why": "The reviewed first pick: fast, long context, one card",
           "kv": "fp8",
           "kv_options": [
             "fp8"
@@ -540,6 +551,7 @@
     {
       "id": "qwen38-27b-fp8-tp2",
       "name": "Qwen3.8-27B FP8 TP2",
+      "family": "Qwen3.8-27B",
       "arch": "Dense 27B \u00b7 Dual B70 TP2",
       "blurb": "Experimental FP8 tensor-parallel diagnostic. This route is held; two independent card services remain the dual-card default.",
       "badge": "RESEARCH HOLD",
@@ -560,6 +572,7 @@
       "recipes": {
         "vllm": {
           "kind": "vllm-tp2",
+          "why": "On hold: a two-card diagnostic, not for daily use",
           "kv_options": [
             "fp8"
           ],
@@ -626,6 +639,7 @@
     {
       "id": "qwen38-27b-sc5",
       "name": "Qwen3.8-27B SC5",
+      "family": "Qwen3.8-27B",
       "arch": "Dense 27B \u00b7 EXL3 mixed-bit",
       "blurb": "Quality pick: turboderp's mixed-bit SC_5.00bpw_H6 (K 4-7) trellis on the patched exl3xpu-mixedk image \u2014 lower KL vs bf16 than plain 4.00bpw at ~0.89x decode speed.",
       "badge": "QUALITY PICK \u00b7 EXL3 MIXED-BIT",
@@ -646,6 +660,7 @@
       "recipes": {
         "exl3": {
           "kind": "exl3",
+          "why": "5-bit EXL3 weights, closer to the full model than 4-bit",
           "kv": "fp8",
           "kv_options": [
             "fp8"
@@ -718,6 +733,7 @@
     {
       "id": "nemotron-35",
       "name": "Nemotron-3.5-Lightning",
+      "family": "Nemotron-3.5-Lightning",
       "arch": "MoE 30B (A3B)",
       "blurb": "MoE with a DFlash draft and an XPU router patch. Current-image speed and long-context checks are pending.",
       "tags": [
@@ -737,6 +753,7 @@
       "recipes": {
         "vllm": {
           "kind": "vllm-dflash",
+          "why": "MoE with a draft model; current image not yet re-checked",
           "kv": "fp8",
           "kv_options": [
             "fp8"
@@ -797,6 +814,7 @@
         },
         "llamacpp": {
           "kind": "gguf",
+          "why": "Simplest setup; 32K default, longer context untested",
           "kv": "q8_0/q4_1",
           "kv_options": [
             "q8_0/q4_1",
@@ -847,6 +865,7 @@
     {
       "id": "nemotron-35-bolt-74b",
       "name": "Nemotron-3.5-Bolt-74B",
+      "family": "Nemotron-3.5-Bolt-74B",
       "arch": "MoE 74B (A9B)",
       "blurb": "Hybrid Mamba-2 + MoE 74B model (about 9B active per token) with image input. Fits one B70 with no offload on a patched llama.cpp SYCL image.",
       "tags": [
@@ -870,6 +889,7 @@
       "recipes": {
         "vllm": {
           "kind": "vllm-tp2",
+          "why": "Two cards for faster replies; 64K context by default",
           "entry": "tp2-entry.sh",
           "patches": [
             "patches/patch_vllm_worker_affinity.py",
@@ -955,6 +975,7 @@
         },
         "llamacpp": {
           "kind": "gguf",
+          "why": "The default for this 74B model: one card, image input",
           "gguf": "/models/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf",
           "search_name": "NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf",
           "image": "ghcr.io/sergiiob/llama.cpp-sycl-b70:b11669-bolt@sha256:c1b871ee87d2790e92605e89d8fa40c41a61afa128bdce55da0f9fba22e3d042",
@@ -1035,6 +1056,7 @@
     {
       "id": "qwen36-27b-ar",
       "name": "Qwen3.6-27B AutoRound INT4",
+      "family": "Qwen3.6-27B",
       "arch": "Dense 27B",
       "blurb": "AutoRound INT4 + fp8 KV. Held 256K context at ~140W in smoke runs.",
       "tags": [
@@ -1054,6 +1076,7 @@
       "recipes": {
         "vllm": {
           "kind": "vllm-autoround",
+          "why": "Intel's INT4 AutoRound build on vLLM, one card",
           "kv_options": [
             "fp8"
           ],
@@ -1105,6 +1128,7 @@
     {
       "id": "thinkingcap-27b",
       "name": "Qwen3.6-27B ThinkingCap",
+      "family": "Qwen3.6-27B",
       "arch": "Dense 27B \u00b7 Q4_K_M",
       "blurb": "GGUF reasoning tune. Full VRAM offload.",
       "tags": [
@@ -1124,6 +1148,7 @@
       "recipes": {
         "llamacpp": {
           "kind": "gguf",
+          "why": "Community fine-tune of Qwen3.6-27B; one GGUF file",
           "gguf": "/models/ThinkingCap-Qwen3.6-27B-Q4_K_M.gguf",
           "search_name": "ThinkingCap-Qwen3.6-27B-Q4_K_M.gguf",
           "image": "ghcr.io/ggml-org/llama.cpp:server-intel-b11429@sha256:3353d968ed8987612b7859828d14d205413567baafed00a90d71d0c23e63d7ba",
@@ -1178,6 +1203,7 @@
     {
       "id": "muse-glimmer",
       "name": "Muse-Glimmer-30B",
+      "family": "Muse-Glimmer-30B",
       "arch": "MoE 30B \u00b7 vision",
       "blurb": "Vision model with a required mmproj sidecar. This recipe does not enable DFlash.",
       "tags": [
@@ -1197,6 +1223,7 @@
       "recipes": {
         "llamacpp": {
           "kind": "gguf",
+          "why": "One GGUF file on one card",
           "gguf": "/models/Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf",
           "search_name": "Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf",
           "image": "ghcr.io/ggml-org/llama.cpp:server-intel-b11429@sha256:3353d968ed8987612b7859828d14d205413567baafed00a90d71d0c23e63d7ba",
@@ -1243,6 +1270,7 @@
     {
       "id": "ornith-35b-gguf",
       "name": "Ornith-1.0-35B GGUF",
+      "family": "Ornith-1.0-35B",
       "arch": "MoE 35B \u00b7 Q4_K_M",
       "blurb": "Uncensored AEON lineage. Lowercase filename is correct (HF quirk).",
       "tags": [
@@ -1262,6 +1290,7 @@
       "recipes": {
         "llamacpp": {
           "kind": "gguf",
+          "why": "Uncensored community model; 32K default, longer untested",
           "gguf": "/models/ornith-1.0-35b-Q4_K_M.gguf",
           "search_name": "ornith-1.0-35b-Q4_K_M.gguf",
           "image": "ghcr.io/ggml-org/llama.cpp:server-intel-b11429@sha256:3353d968ed8987612b7859828d14d205413567baafed00a90d71d0c23e63d7ba",
@@ -1300,6 +1329,7 @@
     {
       "id": "qwen38-flashnext-strata",
       "name": "Qwen3.8-Flash-Next IQ3_XXS",
+      "family": "Qwen3.8-Flash-Next",
       "arch": "180B MoE (37B active) \u00b7 2\u00d7 B70 expert parallel",
       "blurb": "Two B70s with Strata expert parallel: every expert in VRAM, MTP drafting, two 200K-context slots. Runs your own Strata build; the launcher does not ship it.",
       "badge": "2\u00d7 B70 \u00b7 STRATA",
@@ -1320,6 +1350,7 @@
       "recipes": {
         "strata": {
           "kind": "strata",
+          "why": "Two cards, IQ3_XXS quant, kept for comparison",
           "image": "strata-sycl-dev",
           "gpus": [
             0,
@@ -1489,6 +1520,7 @@
     {
       "id": "qwen38-flashnext-iq3s",
       "name": "Qwen3.8-Flash-Next IQ3_S",
+      "family": "Qwen3.8-Flash-Next",
       "arch": "MoE \u00b7 GSQ-RCO IQ3_S",
       "brand": "qwen",
       "blurb": "Higher-bit Flash-Next quant on two B70s. Uses a separate XeStrata pack and config; shares the lookup shard and MTP weights.",
@@ -1511,6 +1543,7 @@
       "recipes": {
         "xestrata": {
           "kind": "xestrata",
+          "why": "Two cards, IQ3_S quant; 262K native context",
           "kv": "int8",
           "kv_options": [
             "int8"
@@ -1558,6 +1591,7 @@
     {
       "id": "inkling2-mini",
       "name": "Inkling 2 Mini",
+      "family": "Inkling 2 Mini",
       "arch": "Looped MoE 26.4B (3.4B/5.4B active)",
       "brand": "thinkingmachines",
       "blurb": "Native NVFP4/MXFP8 looped MoE on ONE 32 GB B70 (vLLM XPU + PR #69186 + opt-in CUTLASS Xe2): up to 80.4 tok/s decode & 3,920 tok/s prefill with DSpark k=7 (106K-163K), or 200K-256K context no-spec.",
@@ -1589,6 +1623,7 @@
       "recipes": {
         "vllm": {
           "kind": "vllm-native",
+          "why": "Fast looped MoE on one card; needs a patched vLLM install",
           "model_path": "",
           "served_model_name": "inkling-2-mini",
           "dtype": "bfloat16",
@@ -1648,6 +1683,7 @@
     {
       "id": "caveling-2-mini",
       "name": "Caveling 2 Mini",
+      "family": "Caveling 2 Mini",
       "arch": "Looped MoE 26.4B (3.4B/5.4B active)",
       "brand": "caveman-so",
       "blurb": "Concise-reasoning fine-tune of Inkling 2 Mini (168 BF16 attention tensors updated; native NVFP4/MXFP8 experts & DSpark k=7 drafter preserved) on ONE 32 GB B70: 92.7→71.2 tok/s decode @ 0–64K (effort=0.9, 10/12 non-empty), 97.8–102.1 tok/s @ effort=0.2, 8/8 quality+Vision PASS.",
@@ -1679,6 +1715,7 @@
       "recipes": {
         "vllm": {
           "kind": "vllm-native",
+          "why": "Inkling 2 Mini tuned for shorter answers; patched vLLM",
           "model_path": "",
           "served_model_name": "caveling-2-mini",
           "dtype": "bfloat16",
@@ -1759,6 +1796,7 @@
       "recipes": {
         "strata": {
           "kind": "strata-hy4",
+          "why": "Tencent Hy4-Flash on two cards; needs a local Strata build",
           "image": "strata-sycl-dev",
           "gpus": [
             0,

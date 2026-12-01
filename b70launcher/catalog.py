@@ -33,7 +33,7 @@ OVERRIDE_KEYS = ("scan_dirs", "models_dir", "ovms_repo", "llama_bin", "vllm_venv
 
 # model-level fields a published recipe update may set (never "id"/"recipes")
 REMOTE_MODEL_FIELDS = ("recommended_engine", "recommendation", "badge", "blurb",
-                       "subtitle", "tags", "chips", "brand")
+                       "subtitle", "tags", "chips", "brand", "family")
 
 # recipe fields a published update may tune. Exec-shaping keys (image,
 # docker_sock, llama_bin, fixed_flags, serve_config, kind, env, and the Strata
@@ -49,7 +49,7 @@ REMOTE_RECIPE_FIELDS = ("ctx", "ctx_max", "ctx_note", "ctx_safe", "power", "dtyp
                         "offload_tensors", "tool_parser", "reasoning_parser",
                         "cim_long_ctx", "search_name", "inner_port", "tp",
                         "perf", "topology", "recipe_ver", "gmu", "gmu_safe", "gmu_safe_budget",
-                        "cookbook_url")
+                        "cookbook_url", "why")
 _MODEL_ID_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 _ENGINE_RE = re.compile(r"[A-Za-z0-9_-]{1,32}")
 _DRAFT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.gguf", re.I)
@@ -60,7 +60,7 @@ _INT_FIELDS = ("ctx", "ctx_max", "ctx_safe", "spec_tokens", "inner_port", "tp")
 _NUM_FIELDS = ("power", "spec_p_min", "gmu", "gmu_safe", "gmu_safe_budget")
 _STR_FIELDS = ("ctx_note", "dtype", "kv", "prefill", "split_mode", "tensor_split", "offload_tensors",
                "tool_parser", "reasoning_parser", "search_name", "cim_long_ctx", "recipe_ver", "perf", "topology",
-               "cookbook_url")
+               "cookbook_url", "why")
 
 
 def _field_type_ok(name, value):
@@ -205,7 +205,7 @@ def apply_recipe_doc(doc, catalog_ver=""):
                         needs_app.append(f"{rm['id']}:{eng}")
                 continue
             for f in REMOTE_MODEL_FIELDS:
-                if f in rm:
+                if f in rm and (f != "family" or isinstance(rm[f], str)):
                     local[f] = rm[f]
             for eng, r in rrecipes.items():
                 if not isinstance(r, dict) or not _ENGINE_RE.fullmatch(str(eng)):
