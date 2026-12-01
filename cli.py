@@ -1741,9 +1741,7 @@ def _source_card(model, engine, plan):
 def _dl_failure(code, message, model_id, engine):
     """One clear block: what happened, then what to do."""
     print(f"  {ERR} {bold(red(DL_TITLES.get(code, 'Download failed')))}", file=sys.stderr)
-    for line in textwrap.wrap(message or "", width=max(40, min(term_width(), 100) - 6),
-                              break_long_words=False, break_on_hyphens=False):
-        print(f"    {line}", file=sys.stderr)
+    print(wrap(message or "", "    "), file=sys.stderr)
     if code in DL_RESUMABLE:
         print(f"    {dim('try again:')} b70 download {model_id} -e {engine}", file=sys.stderr)
 
