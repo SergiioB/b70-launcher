@@ -541,10 +541,29 @@ boundary. `false` for an unknown or already finished id.
 ### `POST /api/stop`
 
 `{"id"}` → `{"ok": bool}` (`false` for an unknown id). Containers:
-`docker stop --time 5` then `docker rm` on the recipe's socket, each with a 15 s
-timeout; "No such container" is tolerated. Native processes: `SIGTERM` to the
-process group (or the adopted PID), `SIGKILL` after ~5 s. Records usage, persists
-state; a Docker refusal raises → `400 {"error": "Stop failed: ..."}`.
+`docker stop --time 5` then `docker rm` on the recipe's socket, each bounded by
+60 s (`runtime.DOCKER_STOP_S`: a GPU container's teardown can outlast `--time`);
+"No such container" is tolerated. Native processes: `SIGTERM` to the
+process group (or the adopted PID), `SIGKILL` after ~5 s. A command that fails
+or times out is not the verdict: the container or process is looked at again
+(up to 10 s for a container still exiting), and only one that really still runs
+ends as `stop_failed`; one that is gone is `stopped`. The request therefore can
+take longer than the 15 s default of an API client; `b70` waits up to 180 s.
+Records usage, persists state; a container that still runs raises →
+`400 {"error": "Stop failed: ..."}` and the entry stays `stop_failed`.
+
+An entry in `stopping` or `stop_failed` still holds its port and cards, so
+launches on them are refused with the entry named and its state spelled out
+("is being stopped and has not exited yet", "could not be stopped and is still
+running"; "still loading" is only for `starting`). Once its container or
+process is gone, any `/api/state`, `/api/servers` or launch reconciles it to
+`stopped` and it stops blocking. The check is one `docker inspect` per socket
+with a 3 s bound, shared by the whole `/api/state` request; a Docker that does
+not answer proves nothing, so the entry keeps blocking. After a launcher restart
+such an entry is adopted as `stop_failed` with its `clear_cmd`. `/api/state` and `/api/servers` list such
+entries (`status` `stopping` / `stop_failed`, `phase` the same words) with
+`clear_cmd` (`b70 stop <id>`), and `preflight` counts them as owning their
+card rather than showing a foreign workload.
 
 ### `POST /api/gpu/stop-client`
 
@@ -581,9 +600,13 @@ than signaled.
 completion to `127.0.0.1:<port>` with `temperature 0`, `enable_thinking: false`,
 and `max_tokens` 512 by default (120 s timeout). The `id` is looked up in the
 running table; otherwise the port is used (default 8000). A port outside
-1-65535 → `400`. An id/port resolving to a server that is not `running`
-returns `ok: false` without dialing the endpoint:
-`"Server <id> is <status> (<phase>); the endpoint is not ready yet."`
+1-65535 → `400`. A bare port resolves to the tracked server that owns it now:
+a live one (`running`, then `starting`, `stopping`, `stop_failed`) wins, and a
+`stopped` or `exited` entry left on a port that was reused never answers for it
+(an untracked port is probed as is). An id/port resolving to a server that is
+not `running` returns `ok: false` without dialing the endpoint:
+`"Server <id> is <status> (<phase>); the endpoint is not ready yet."` (the
+phase is left out once it only repeats the status, as for `stopped`).
 
 ```json
 {"ok", "answer", "reasoning", "finish_reason", "http_status", "elapsed_s",

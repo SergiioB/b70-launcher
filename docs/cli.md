@@ -41,8 +41,8 @@ Stdlib only, Python 3.9+, no GUI dependencies. Installed as
 | `b70 launch <model>` | launch a recipe and wait for the OpenAI endpoint |
 | `b70 launch` | interactive picker on a TTY: model → engine (only when there is a choice) → one summary line, Enter launches (see [The picker](#the-picker)) |
 | `b70 launch <path>` | serve any artifact under a scan root (`__custom__` recipe) |
-| `b70 stop [rid]` | stop an engine (`--all` for everything; no arg = the only running one; nothing running = exit 0) |
-| `b70 status` | GPUs (draw/cap/temp/busy %/VRAM) + engines (status, load time, tok/s, tokens) |
+| `b70 stop [rid]` | stop an engine (`--all` for everything; no arg = the only running one; nothing running = exit 0). Waits up to 3 min for a GPU container to exit and reports what really happened, not the end of the wait |
+| `b70 status` | GPUs (draw/cap/temp/busy %/VRAM) + engines (status, load time, tok/s, tokens). An engine that is `stopping` or `stop_failed` still holds its port and GPU: a `blocks port …, GPU …` line names it and the command that clears it (`b70 stop <id>`) |
 | `b70 monitor` | live dashboard on a TTY; one snapshot when piped (`-f` streams, `--once` single) |
 | `b70 logs <rid>` | engine log tail (`-f` follow by byte offset, `-n` lines, default 60) |
 | `b70 test [rid|port] [prompt]` | smoke prompt end-to-end; latency + approx tok/s (`--show-thinking` also prints the reasoning text) |
@@ -313,7 +313,14 @@ local agents an OpenAI client.
 - `b70 test` reports the answer and the reasoning text separately and exits 1
   when the engine returned reasoning only.
 - `b70 stop` understands "starting" engines too: mid-load launches are
-  cancelled cleanly.
+  cancelled cleanly. It also picks up `stopping` and `stop_failed` engines, so a stop that
+  failed can be repeated: with `--all`, or with no argument when nothing else
+  is running (a single live engine is the no-argument target; a stuck leftover
+  never hides it). An entry whose
+  container or process is already gone is cleared on the next status call or
+  launch and never blocks a port or a GPU.
+- `b70 test <id>` posts the id it resolved, so it never tests another server
+  that reused the port; `b70 test <port>` goes to the live server on that port.
 - `b70 recipes-update <model>` without `-e` updates that model's engines one
   by one; it never applies the whole catalog. `-e` without a model is a usage
   error.
