@@ -264,22 +264,28 @@ class TestDeleteJobs(unittest.TestCase):
         self.fail("delete job did not finish in %.0fs" % timeout)
 
     def test_job_deletes_and_reports_progress(self):
-        real_rmtree = shutil.rmtree
+        real_delete = storage._delete_model
         started = threading.Event()
+        release = threading.Event()
 
-        def slow_rmtree(target, *a, **kw):
+        def slow_delete(item, mode="permanent"):
+            # hold the worker inside the delete until this test has looked at the
+            # job: a same-disk trash is a single os.rename, so without this gate
+            # a fast (or slow, descheduled) runner finishes it before the
+            # assertion below — that race made this test fail on CI
             started.set()
-            time.sleep(0.15)
-            return real_rmtree(target, *a, **kw)
+            release.wait(10)
+            return real_delete(item, mode=mode)
 
         d = write_file(self.root / "big-model" / "w.bin")
         item = self.snap_item(d.parent)
-        with mock.patch.object(storage.shutil, "rmtree", slow_rmtree):
+        with mock.patch.object(storage, "_delete_model", slow_delete):
             job = storage.start_delete([item["id"]], mode="trash")
             self.assertEqual(job["state"], "running")
-            started.wait(5)
-            # the API thread is free while the worker holds the rmtree
+            self.assertTrue(started.wait(5), "the delete worker never started")
+            # the API thread is free while the worker holds the delete
             self.assertIsNotNone(storage.job_status(job["id"]))
+            release.set()
             done = self.wait_done(job["id"])
         self.assertFalse(d.exists())
         self.assertEqual(done["state"], "done")
