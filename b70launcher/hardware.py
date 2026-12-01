@@ -211,6 +211,66 @@ def pcie_link(pci, sysfs_root="/sys", overrides=None):
 
 
 DESKTOP_VRAM_BUSY_MIB = 512  # desktop VRAM at/above this marks a desktop card
+# headroom left on top of the measured desktop VRAM when a selected card also
+# drives the display (compositor bursts, video decode, another login session)
+DESKTOP_HEADROOM_MIB = 1024
+
+
+def drives_display(device):
+    """Whether this card drives the desktop: a connected DRM connector, or a
+    desktop client holding enough VRAM on it (the fallback when the connector
+    status is not readable). The preflight publishes it per device as
+    ``drives_display`` so the CLI and the app label exactly what the default skips."""
+    if "drives_display" in device:
+        return bool(device["drives_display"])
+    return bool(device.get("is_display")) or \
+        (device.get("desktop_vram_mib") or 0) >= DESKTOP_VRAM_BUSY_MIB
+
+
+def default_launch_gpus(devices):
+    """The card a single-card recipe gets when the caller sends no GPU.
+
+    The first free, accessible B70 that does not drive the display; a display
+    card only when it is the only free one. Every caller — the CLI default, the
+    interactive picker, the API when no ``gpus`` are sent, and the app's
+    preselected card — reads this, so the choice is made in one place."""
+    free = [i for i, d in enumerate(devices or [])
+            if d.get("b70") and d.get("accessible") and not d.get("busy")]
+    free.sort(key=lambda i: drives_display(devices[i]))  # stable: index order on ties
+    return free[:1]
+
+
+def gmu_cap(desktop_mib, total_mib):
+    """``--gpu-memory-utilization`` ceiling on a card that also drives the
+    desktop: the measured desktop footprint plus ``DESKTOP_HEADROOM_MIB``
+    stays untouched, clamped to a range an engine can still use."""
+    cap = (1 - ((desktop_mib or 0) + DESKTOP_HEADROOM_MIB) / total_mib) if total_mib else 0.85
+    return max(0.50, min(round(cap, 2), 0.95))
+
+
+def display_cap_warning(gpu, device, requested, applied, ctx, devices):
+    """One sentence for a single-card launch whose engine budget was lowered
+    because the card drives the desktop. The numbers are the ones the builder
+    actually used (``requested`` → ``applied`` ``--gpu-memory-utilization``),
+    so only engines that take that budget ever get it. The next step names a
+    free card that does not drive a display, or says what else can be done."""
+    total = (device or {}).get("vram_total_mib") or 0
+    desk = (device or {}).get("desktop_vram_mib") or 0
+    out = (f"GPU {gpu} drives the desktop ({desk:,.0f} MiB desktop VRAM in use): the engine gets "
+           f"{applied:.2f} of {total:,.0f} MiB ({applied * total:,.0f} MiB) instead of the "
+           f"{requested:.2f} ({requested * total:,.0f} MiB) it was tuned for")
+    out += f", so its {int(ctx):,} context may not fit." if ctx else ", so its context may not fit."
+    others = [i for i, d in enumerate(devices or []) if i != gpu and d.get("b70")]
+    free = [i for i in others if devices[i].get("accessible") and not devices[i].get("busy")
+            and not drives_display(devices[i])]
+    if free:
+        out += f" GPU {free[0]} does not drive a display — launch there with -g {free[0]}."
+    elif others:
+        out += (f" GPU {others[0]} is busy or unavailable right now; free it (`b70 status` shows "
+                f"what runs there) and launch with -g {others[0]}, or lower the context with --ctx.")
+    else:
+        out += " This is the only B70 here: if the load fails, lower the context with --ctx."
+    return out
 
 
 def _card_connectors(sysfs, card):
@@ -329,6 +389,7 @@ def hardware_preflight(sysfs_root=None, clients=None):
                             "vram_free_mib": vram_free_mib,
                             "is_display": is_display,
                             "desktop_vram_mib": desk_mib,
+                            "drives_display": bool(is_display) or (desk_mib or 0) >= DESKTOP_VRAM_BUSY_MIB,
                             "usable_vram_mib": (vram_free_mib if vram_free_mib is not None else
                                                 (round(vram_total / 1048576 - desk_mib, 1)
                                                  if vram_total else None)),
@@ -345,6 +406,7 @@ def hardware_preflight(sysfs_root=None, clients=None):
         {"render": d["render"], "label": d["label"], "vram_total_mib": d["vram_total_mib"],
          "power_cap_w": d["power_cap_w"], "accessible": d["accessible"], "b70": d["b70"],
          "is_display": d["is_display"], "desktop_vram_mib": d["desktop_vram_mib"],
+         "drives_display": d["drives_display"],
          "usable_vram_mib": d["usable_vram_mib"]}
         for d in devices]}
     blockers = gpu_blockers + docker_blockers
@@ -623,15 +685,10 @@ def enrich_busy(preflight, owned_gpus=(), owned_cnames=(), owned_pids=()):
         devices.append(d)
     out["devices"] = devices
     out["foreign"] = list(foreign_map.values())
-    # default launch card: first free accessible B70 (contract /api/state),
-    # preferring a card that does not drive the desktop
-    free = [i for i, d in enumerate(devices) if d.get("b70") and d.get("accessible") and not d.get("busy")]
-    free.sort(key=lambda i: bool(devices[i].get("is_display")))
+    # default launch card: a free accessible B70 that does not drive the
+    # desktop, from the one selection policy every caller shares
     dflt = dict(out.get("default") or {})
-    if free:
-        dflt["gpus"] = [free[0]]
-    else:
-        dflt["gpus"] = []
+    dflt["gpus"] = default_launch_gpus(devices)
     out["default"] = dflt
     return out
 

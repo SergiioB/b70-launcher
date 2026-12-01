@@ -30,7 +30,8 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from b70launcher import launch_errors
+from b70launcher import hardware, launch_errors
+from b70launcher.builders.common import default_gpus
 from b70launcher.paths import VERSION as CLI_VERSION
 API_TIMEOUT = 15
 
@@ -469,34 +470,36 @@ def _preflight_cards(pf):
             "b70": c.get("b70", True),
             "vram_used_mib": c.get("vram_used_mib"),
             "vram_total_mib": c.get("vram_total_mib"),
+            "is_display": bool(c.get("is_display")),
+            "drives_display": bool(c.get("drives_display", c.get("is_display"))),
+            "desktop_vram_mib": c.get("desktop_vram_mib"),
         })
     return out
 
 
-def default_gpus(recipe, preflight=None):
-    """GPU selection a recipe implies when the user doesn't pass --gpus.
-
-    Recipes that declare `gpus`/`tp` (dual-card tensor split / TP2) need those
-    indices sent, or build() tensor-splits across a single device. For single-card
-    recipes, prefer the first free B70 card from `preflight` when available."""
-    g = recipe.get("gpus")
-    if isinstance(g, list) and g and all(isinstance(i, int) and i in (0, 1) for i in g):
-        return sorted(set(g))
-    tp = recipe.get("tp")
-    if isinstance(tp, int) and tp > 1:
-        return list(range(min(tp, 2)))
-    if recipe.get("kind") == "vllm-tp2":
-        return [0, 1]
-    if isinstance(preflight, dict):
-        d_gpus = (preflight.get("default") or {}).get("gpus")
-        if isinstance(d_gpus, list) and d_gpus and isinstance(d_gpus[0], int):
-            return [d_gpus[0]]
-        for c in _preflight_cards(preflight):
-            if not c["busy"] and c["accessible"] and c["b70"]:
-                return [c["index"]]
-    return [0]
+def _card_note(card):
+    """` · display card (5,213 MiB desktop)` for a card that drives the desktop."""
+    if not card.get("drives_display", card.get("is_display")):
+        return ""
+    desk = card.get("desktop_vram_mib") or 0
+    return dim(f" · display card ({desk:,.0f} MiB desktop)" if desk else " · display card")
 
 
+def _display_launch_warning(c, model_id, engine, ctx, gpus):
+    """The plan's display-card sentence, said before the launch starts. It
+    comes from the daemon's own dry build, so the numbers are the budget the
+    engine will really get (and engines that take no budget never get one)."""
+    if c is None:
+        return None
+    cfg = {"model_id": model_id, "engine": engine, "gpus": list(gpus or []), "dry_run": True}
+    if ctx:
+        cfg["ctx"] = ctx
+    try:
+        built = c.post("/api/build", cfg, timeout=30)
+    except CliError:
+        return None
+    return next((w for w in built.get("warnings") or []
+                 if "drives the desktop" in w and "may not fit" in w), None)
 
 
 def resolve_rid(client, query, allow_port=True):
@@ -1197,7 +1200,7 @@ def _interactive_launch_opts(st, model, engine, recipe, a, c=None):
                     status = green("free")
                 rec_mark = (" " + yellow("★ default")) if [idx] == def_gpus else ""
                 print(f"  {cyan('[' + str(idx) + ']')} GPU {idx} · {label}"
-                      + (f" ({pci})" if pci else "") + f" · {status}{rec_mark}")
+                      + (f" ({pci})" if pci else "") + f" · {status}{_card_note(card)}{rec_mark}")
             if len(cards) >= 2:
                 both_busy = any(card["busy"] for card in cards[:2])
                 both_status = yellow("busy") if both_busy else green("free")
@@ -1205,6 +1208,9 @@ def _interactive_launch_opts(st, model, engine, recipe, a, c=None):
                 print(f"  {cyan('[0,1]')} Both GPUs (0,1) · {both_status}{rec_mark}")
         raw_gpu = _ask(f"{bold('gpu')} [{dim(def_gpu_str)}]{bold(':')} ")
         chosen_gpus = parse_gpus(raw_gpu) if raw_gpu else def_gpus
+        display_warn = _display_launch_warning(c, model["id"], engine, a.ctx, chosen_gpus)
+        if display_warn:
+            print(f"  {WARN} {yellow(display_warn)}")
 
         # Offer to stop blocking workloads if a chosen GPU is busy
         card_by_idx = {card["index"]: card for card in cards}
@@ -1300,6 +1306,9 @@ def _interactive_confirm(g, c, st, matches, model, engine, recipe, a):
         fix = ("Pick another card with -g, or stop it: b70 stop" if a.gpus
                else "Press o to pick another GPU, or stop it: b70 stop")
         print(f"  {WARN} {yellow('In use by ' + held_by + '.')} {dim(fix)}")
+    display_warn = _display_launch_warning(c, model["id"], engine, ctx, gpus)
+    if display_warn:
+        print(f"  {WARN} {yellow(display_warn)}")
     while True:
         raw = _ask(f"  {dim('[Enter = launch, o = options, q = quit]')} ").lower()
         if raw in ("o", "options"):
@@ -1534,6 +1543,13 @@ def cmd_launch(g, a):
                 print(f"{DOT} {bold(rid_guess)} is already {prev.get('status')}")
                 print(f"  {dim('endpoint:')} {prev.get('endpoint')}   {dim('open:')} b70 open {port}")
             return 0
+        # said before anything starts: a display card leaves less VRAM than the
+        # recipe was tuned for, and the free card is named
+        display_warn = None if attached is not None else _display_launch_warning(
+            c, cfg["model_id"], cfg["engine"], cfg.get("ctx"), gpus)
+        if display_warn:
+            print(f"  {WARN} {yellow(display_warn)}", file=sys.stderr if g.json else sys.stdout)
+
 
     if a.dry_run:
         cfg["dry_run"] = True

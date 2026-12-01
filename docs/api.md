@@ -165,12 +165,19 @@ list of every detected render-node holder —
 show what is on each card. `desktop` rows never mark a card `busy` and are
 never stoppable; `stoppable` marks a non-desktop foreign workload the
 `/api/gpu/stop-client` endpoint will accept (it re-verifies everything
-itself). The default launch card prefers a free non-display B70. When a
-launch still selects a display card (`is_display`, or `desktop_vram_mib` ≥
-512 MiB), `POST /api/build`/`preview` caps `--gpu-memory-utilization` to leave
-the measured desktop footprint plus 1 GiB untouched, steps a non-explicit
-`ctx` down to `ctx_safe`, and emits a warning naming the detected desktop
-VRAM.
+itself). A card counts as a display card when `is_display` is true **or** its
+`desktop_vram_mib` is at least 512 MiB, and `preflight.default.gpus` is the
+first free, accessible B70 that is not one — a display card only when it is the
+only free card. That one choice (`hardware.default_launch_gpus`) is what the
+CLI default, the picker, `POST /api/build` when no `gpus` are sent, and the
+app's preselected card all use. When a launch still selects a display card
+(`is_display`, or `desktop_vram_mib` ≥ 512 MiB), `POST /api/build`/`preview`
+caps `--gpu-memory-utilization` to leave the measured desktop footprint plus
+1 GiB untouched, steps a non-explicit `ctx` down to `ctx_safe`, and — when the
+capped budget is below the recipe's own `gmu` budget — adds a warning that
+names the desktop VRAM in use, says the recipe's context may not fit, and names
+the free non-display card to launch on instead (`-g N`). The same sentence is
+printed by `b70 launch` before it posts the launch.
 
 ### `GET /api/scan`
 

@@ -970,11 +970,11 @@ function gpuChoices(r){const devices=deviceList();const need=gpuCount(r);
   return sizes.flatMap(k=>combos(k)).map(ix=>{const ds=ix.map(devAt);const reasons=ds.map(why).filter(Boolean);
     const links=ds.map(d=>d.pcie?.gen?`${d.pcie.gen}.0 x${d.pcie.width}`:'?');
     const label=ix.length===1
-      ?`GPU ${ix[0]}${ds[0].label?' · '+ds[0].label.replace(' · ',' '):''}${ds[0].pcie?.gen?' · '+linkText(ds[0].pcie):''}`
+      ?`GPU ${ix[0]}${ds[0].label?' · '+ds[0].label.replace(' · ',' '):''}${ds[0].pcie?.gen?' · '+linkText(ds[0].pcie):''}${(ds[0].drives_display??ds[0].is_display)?' · display':''}`
       :`GPUs ${ix.join(' + ')} · PCIe ${links.join(' + ')}${need===1?' · split across cards':''}`;
     return{value:ix.join(','),label:reasons.length?`${label} — ${reasons.join(', ')}`:label,disabled:reasons.length>0};});}
 function renderGpus(){const r=recipe();if(!r)return;const devices=deviceList();const need=gpuCount(r);
-  const sig=JSON.stringify([devices.map(d=>[d.label,d.busy,d.busy_by,d.accessible,d.b70,d.pcie]),recipeKey()]);
+  const sig=JSON.stringify([devices.map(d=>[d.label,d.busy,d.busy_by,d.accessible,d.b70,d.pcie,d.is_display,d.drives_display,d.desktop_vram_mib]),recipeKey()]);
   const values=gpuChoices(r);const cc=cardsCheck(r);
   if(!values.length||values.every(v=>v.disabled)){S.sig.gpus='';
     $('gpu').innerHTML=`<option value="" selected>${cc.enough?'No free GPU':`Needs ${gpuWord(need)}`}</option>`;
@@ -990,7 +990,8 @@ function renderGpus(){const r=recipe();if(!r)return;const devices=deviceList();c
   const slow=sel.length>1&&(sel.some(d=>linkSlow(d.pcie))||new Set(sel.map(d=>linkText(d.pcie))).size>1);
   $('gpu-hint').textContent=need>1?(slow?'The cards trade data on every token, so the slowest PCIe link sets the speed.'
     :`Uses ${need} cards. Each one's PCIe link is shown; set it under Hardware if it is wrong.`)
-    :sel.length>1?'Splits the model across both cards. One card is enough for this recipe.':'Only free, accessible cards can launch.';}
+    :sel.length>1?'Splits the model across both cards. One card is enough for this recipe.'
+    :'Only free, accessible cards can launch. A card that drives the display is picked only when no other card is free.';}
 
 function renderClients(){const c=clients();const prev=$('client').value;
   $('client').innerHTML=CLIENTS.map(([id,label])=>{
@@ -1301,7 +1302,7 @@ function gpuCardHtml(d,i){const c=cardReading(d,i);const p=d.pcie||{};
     ...LINK_CHOICES.map(([g,w])=>`<option value="${g}x${w}"${p.source==='user'&&p.gen===g&&p.width===w?' selected':''}>PCIe ${g}.0 x${w}</option>`)].join('');
   const pct=c.used!=null&&c.total?Math.min(100,c.used/c.total*100):null;
   const memCls=pct==null?'':pct>=90?'crit':pct>=80?'hot':'';
-  const isDisplay=Boolean(d.is_display)||(d.desktop_vram_mib||0)>0;
+  const isDisplay=Boolean(d.drives_display??(d.is_display||(d.desktop_vram_mib||0)>0));
   const badge=isDisplay?`<span class="gpu-badge display">Display${d.desktop_vram_mib?` · ~${Math.round(d.desktop_vram_mib)} MiB desktop`:''}</span>`
     :'<span class="gpu-badge dedicated">Dedicated</span>';
   const cap=c.p.cap_w??d.power_cap_w;
