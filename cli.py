@@ -705,7 +705,7 @@ def cmd_serve(g, a):
             st = c.get("/api/state")
             if g.json:
                 jprint({"ok": True, "already_running": True, "api": c.api,
-                        "version": st.get("version"), "token_file": str(token_file())})
+                        "version": st.get("version"), "token_file": str(token_file(c.port))})
             else:
                 print(f"{OK} daemon already running at {cyan(c.api)} "
                       f"(b70-launcher {st.get('version', '?')})")
@@ -731,7 +731,7 @@ def cmd_serve(g, a):
         pass
     if g.json:
         jprint({"ok": True, "api": c2.api, "version": st.get("version"),
-                "token_file": str(token_file()), "daemon_log": str(state_dir() / "logs" / "daemon.log")})
+                "token_file": str(token_file(c2.port)), "daemon_log": str(state_dir() / "logs" / "daemon.log")})
     else:
         print(f"{OK} daemon up at {cyan(c2.api)}  (b70-launcher {st.get('version', '?')})")
         if not g.quiet:
@@ -2219,10 +2219,10 @@ def cmd_doctor(g, a):
     if g.json:
         jprint({"version": st.get("version"), "api": c.api,
                 "preflight": pf, "scan": {"roots": scan.get("roots"), "state": scan.get("state")},
-                "token_file": str(token_file())})
+                "token_file": str(token_file(c.port))})
         return 0
     print(bold(f"  doctor — b70-launcher {st.get('version', '?')} @ {c.api}"))
-    print(f"  {dim('token file')}  {token_file()}")
+    print(f"  {dim('token file')}  {token_file(c.port)}")
     print(f"  {dim('scan roots')}  {', '.join(scan.get('roots') or ['-'])}  {dim('(' + str(scan.get('state', '?')) + ')')}")
     cards = pf.get("profile", {}).get("cards", [])
     if cards:
