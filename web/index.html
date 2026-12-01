@@ -1026,7 +1026,7 @@ function renderAvailability(){const r=recipe(),mt=match();if(!r)return;
   else if(cls==='dl'){
     rows.push(`<div class="avail dl"><span class="lead"><span class="dot"></span>Download required</span>
       <span class="detail">${esc(shortQuant(r.download.quant)||'Model files')} from <code>${esc(r.download.repo)}</code>${freeDisk}${
-        String(mt?.reason||'').startsWith('incompatible')?`<br><span class="meta">Found a related file this engine cannot load: ${esc(mt.reason.replace('incompatible: ',''))}</span>`:''}</span></div>`);}
+        String(mt?.reason||'').startsWith('incompatible')?relatedFiles(mt.reason):''}</span></div>`);}
   else{
     rows.push(`<div class="avail"><span class="lead"><span class="dot"></span>Not on disk</span>
       <span class="detail">No verified download for this recipe.
@@ -1047,6 +1047,9 @@ function renderAvailability(){const r=recipe(),mt=match();if(!r)return;
     rows.push(`<p class="note">Local variant. The recipe default is ${esc(shortQuant(r.download.quant))}.</p>`);}
   box.innerHTML=rows.join('');}
 
+function relatedFiles(reason){const items=reason.replace('incompatible: ','').split('; ').filter(Boolean);
+  return`<details class="meta"><summary>${items.length} related file${items.length===1?'':'s'} on disk ${items.length===1?'is':'are'} for other engines</summary>${
+    items.map(x=>`<div>${esc(x)}</div>`).join('')}</details>`;}
 function renderCookbook(){const m=model(),r=recipe(),mt=match();if(!m||!r)return;
   const prov=getProvider(m);
   const dl=r.download||{};
