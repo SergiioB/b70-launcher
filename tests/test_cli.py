@@ -165,6 +165,31 @@ class TestParser(unittest.TestCase):
         self.assertTrue(a.quiet and a.no_color)
 
 
+class TestTokenFile(unittest.TestCase):
+    """The token file belongs to the daemon port, never to the default one."""
+
+    def setUp(self):
+        self._env = mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(TMP / "cli-token-state")})
+        self._env.start()
+        self.addCleanup(self._env.stop)
+        for name in ("B70_API", "B70_TOKEN_FILE"):
+            self.addCleanup(os.environ.pop, name, None)
+            os.environ.pop(name, None)
+
+    def test_explicit_port_wins_over_the_environment_default(self):
+        self.assertEqual(cli.token_file(7599).name, "token-7599")
+        self.assertEqual(cli.token_file(7599).parent.name, "b70-launcher")
+
+    def test_no_port_falls_back_to_the_api_environment(self):
+        self.assertEqual(cli.token_file().name, "token-7570")  # no B70_API set
+        os.environ["B70_API"] = "http://127.0.0.1:7599"
+        self.assertEqual(cli.token_file().name, "token-7599")
+
+    def test_override_path_is_used_as_is(self):
+        os.environ["B70_TOKEN_FILE"] = str(TMP / "token-override")
+        self.assertEqual(cli.token_file(7599), TMP / "token-override")
+
+
 class TestResolveRid(unittest.TestCase):
     RUNNING = [
         {"id": "qwen38-27b-vllm-8000", "status": "running", "port": 8000,
@@ -275,16 +300,12 @@ class TestCliE2E(unittest.TestCase):
 
     def b70(self, *argv, extra_env=None):
         """Run the CLI against the test daemon; return (rc, stdout, stderr)."""
-        env = {
+        env = support_env.child_env({
             "HOME": str(self.home),
             "XDG_STATE_HOME": str(self.state),
-            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "B70_API": f"http://127.0.0.1:{self.port}",
             "B70_TOKEN": self.token,
-            "NO_COLOR": "1",
-            "LANG": "C.UTF-8",
-            "LC_ALL": "C.UTF-8",
-        }
+        })
         if extra_env:
             env.update(extra_env)
         r = subprocess.run([sys.executable, str(ROOT / "cli.py"), *argv],
@@ -455,6 +476,31 @@ class TestCliE2E(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("doctor", out)
         self.assertIn("Docker", out)  # masked PATH → docker blocker shown
+
+    def test_doctor_names_the_token_file_of_the_daemon_it_talks_to(self):
+        """`b70 doctor --api http://127.0.0.1:<other port>` printed the 7570
+        token file, which does not exist for that daemon."""
+        rc, out, err = self.b70("doctor", "--api", f"http://127.0.0.1:{self.port}",
+                                extra_env={"B70_API": ""})
+        self.assertEqual(rc, 0, err or out)
+        self.assertIn(str(self.state / "b70-launcher" / f"token-{self.port}"), out)
+        self.assertNotIn("token-7570", out)
+
+    def test_doctor_json_names_the_token_file_of_the_daemon_it_talks_to(self):
+        rc, out, err = self.b70("--json", "doctor", "--api", f"http://127.0.0.1:{self.port}",
+                                extra_env={"B70_API": ""})
+        self.assertEqual(rc, 0, err or out)
+        self.assertEqual(json.loads(out)["token_file"],
+                         str(self.state / "b70-launcher" / f"token-{self.port}"))
+
+    def test_serve_json_names_the_token_file_of_the_port_it_started(self):
+        rc, out, err = self.b70("--json", "serve", "--api", f"http://127.0.0.1:{self.port}",
+                                extra_env={"B70_API": ""})
+        self.assertEqual(rc, 0, err or out)
+        body = json.loads(out)
+        self.assertTrue(body.get("already_running"), body)
+        self.assertEqual(body["token_file"],
+                         str(self.state / "b70-launcher" / f"token-{self.port}"))
 
     def test_scan_and_settings(self):
         rc, out, _ = self.b70("scan", "--roots", str(self.artdir))

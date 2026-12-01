@@ -192,15 +192,38 @@ class CodexNoWriteTests(unittest.TestCase):
 
 
 class CodexOverrideAcceptanceTests(unittest.TestCase):
-    """Feed the generated overrides to Codex itself (local config parse only)."""
+    """Feed the generated overrides to Codex itself (local config parse only).
+
+    The CLI comes from PATH (skipped when absent) but always runs in an
+    isolated ``HOME``/``CODEX_HOME`` and a clean environment: a host install may
+    be a wrapper (mise, npx, direnv) that reads state under the real home, and
+    the suite must neither depend on that nor touch it. When the binary cannot
+    answer ``--version`` under those conditions it is not usable in isolation
+    on this machine, so the case skips and says why."""
 
     def setUp(self):
-        if shutil.which("codex") is None:
+        self.binary = shutil.which("codex")
+        if self.binary is None:
             self.skipTest("codex CLI not installed")
         self.tmp = tempfile.TemporaryDirectory()
-
-    def tearDown(self):
-        self.tmp.cleanup()
+        self.addCleanup(self.tmp.cleanup)
+        self.env = codex_client.codex_env({
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": self.tmp.name,
+            "CODEX_HOME": self.tmp.name,
+            "TERM": "dumb",
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8",
+        })
+        try:
+            probe = subprocess.run([self.binary, "--version"], cwd=self.tmp.name,
+                                   env=self.env, capture_output=True, text=True,
+                                   timeout=120)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            self.skipTest(f"codex CLI at {self.binary} is not runnable in an isolated HOME: {exc}")
+        if probe.returncode != 0:
+            self.skipTest(f"codex CLI at {self.binary} is not runnable in an isolated HOME "
+                          f"(exit {probe.returncode}): {probe.stderr.strip()[:400]}")
 
     def test_codex_accepts_generated_overrides(self):
         argv = codex_client.codex_argv(BASE_URL, "active", CTX, MAX_OUT)
@@ -210,15 +233,12 @@ class CodexOverrideAcceptanceTests(unittest.TestCase):
         overrides = [t for t in overrides if t != "--skip-git-repo-check"]
         model_flag = overrides.index("-m")
         overrides[model_flag : model_flag + 2] = ["-c", 'model="active"']
-        env = dict(os.environ)
-        env.update(codex_client.codex_env({}))
-        env["HOME"] = self.tmp.name
-        env["CODEX_HOME"] = self.tmp.name
         proc = subprocess.run(
-            ["codex", "debug", "prompt-input"] + overrides,
+            [self.binary, "debug", "prompt-input"] + overrides,
             capture_output=True,
             text=True,
-            env=env,
+            env=self.env,
+            cwd=self.tmp.name,
             timeout=120,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr[-2000:])

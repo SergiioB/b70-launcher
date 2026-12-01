@@ -7,7 +7,6 @@ stores ownership. Render-node clients identify non-desktop GPU workloads.
 Without a readable client, unowned VRAM above 4 GiB is a conservative
 fallback; it does not identify a workload.
 """
-import glob
 import json
 import re
 import sys
@@ -26,6 +25,17 @@ VRAM_CACHE = {}   # pci -> (ts, used_gb, total_gb); _vram_mm sudo-forks per GPU
 
 BUSY_VRAM_MIB = 4096  # heuristic floor — proof requires engine attribution
 CLIENT_CACHE = {"ts": 0.0, "data": []}
+
+# Probe roots. Production always reads the real ones; the test fixture points
+# them at a fake tree so a result never depends on the machine running the
+# suite. Caching stays tied to the real roots only.
+SYSFS_ROOT = "/sys"
+PROC_ROOT = "/proc"
+
+
+def _render_accessible(name):
+    """Whether this user may open the DRM node an engine would inherit."""
+    return os.access(f"/dev/dri/{name}", os.R_OK | os.W_OK)
 
 
 def _read_int(path):
@@ -253,9 +263,13 @@ def _display_info(sysfs, card, render_name, clients):
     return is_display, desk
 
 
-def hardware_preflight(sysfs_root="/sys", clients=None):
-    """Base preflight (cached 10 s): devices, union blockers, profile, default."""
+def hardware_preflight(sysfs_root=None, clients=None):
+    """Base preflight (cached 10 s): devices, union blockers, profile, default.
+
+    ``sysfs_root`` defaults to :data:`SYSFS_ROOT`; any other root is a one-off
+    read (never cached), which is how tests inspect a fake sysfs tree."""
     import stat as stat_m
+    sysfs_root = SYSFS_ROOT if sysfs_root is None else sysfs_root
     now = time.time()
     caching = sysfs_root == "/sys"
     if caching and PREFLIGHT_CACHE["data"] and now - PREFLIGHT_CACHE["ts"] < 10:
@@ -316,7 +330,7 @@ def hardware_preflight(sysfs_root="/sys", clients=None):
             devices.append({"render": f"/dev/dri/{render.name}", "pci": pci,
                             "vendor": vendor, "device": device, "label": label,
                             "card": card_of.get(dev.resolve()),
-                            "accessible": os.access(f"/dev/dri/{render.name}", os.R_OK | os.W_OK),
+                            "accessible": _render_accessible(render.name),
                             "b70": b70,
                             "vram_total_mib": round(vram_total / 1048576, 1) if vram_total else None,
                             "vram_used_mib": round(vram_used / 1048576, 1) if vram_used else None,
@@ -394,8 +408,10 @@ DESKTOP_EXE_PATTERN = (
 DESKTOP_EXE_RE = re.compile(DESKTOP_EXE_PATTERN, re.I)
 
 
-def gpu_clients(proc_root="/proc"):
+def gpu_clients(proc_root=None):
     """Rich per-client GPU rows: every render-node holder, desktop included.
+
+    ``proc_root`` defaults to :data:`PROC_ROOT`.
 
     Each row is ``{"pid", "exe", "name", "render", "cid", "cgroup", "desktop",
     "vram_mib", "uid", "container", "stoppable"}``, one row per (pid, render
@@ -407,6 +423,7 @@ def gpu_clients(proc_root="/proc"):
     client's cgroup places it inside a container. ``stoppable`` is a UI hint
     (``not desktop``); the stop endpoint re-verifies detection, desktop
     status and ownership itself before signaling anything."""
+    proc_root = PROC_ROOT if proc_root is None else proc_root
     if proc_root == "/proc" and time.monotonic() - CLIENT_CACHE["ts"] < 10:
         return CLIENT_CACHE["data"]
     code = r'''
@@ -645,7 +662,7 @@ def _vram_mm(pci):
     used_gb = total_gb = None
     try:
         res = subprocess.run(["sudo", "-n", "cat",
-                              f"/sys/kernel/debug/dri/{pci}/tile0/vram_mm"],
+                              f"{SYSFS_ROOT}/kernel/debug/dri/{pci}/tile0/vram_mm"],
                              capture_output=True, text=True, timeout=3)
         if res.returncode == 0:
             avail = total = 0
@@ -666,7 +683,7 @@ def _act_freq(pci):
     """Actual GT clock in MHz. 0 means idle (RC6); only fall back to cur_freq, the clock the
     driver *requested* and which sits at the maximum on an idle card, when act_freq is absent."""
     for rel in ("tile0/gt0/freq0/act_freq", "tile0/gt0/freq0/cur_freq"):
-        v = _read_int(Path(f"/sys/bus/pci/devices/{pci}/{rel}"))
+        v = _read_int(Path(f"{SYSFS_ROOT}/bus/pci/devices/{pci}/{rel}"))
         if v is not None:
             return v
     return None
@@ -685,7 +702,7 @@ def power_probe():
             # never label every xe card "Arc Pro B70" (audit L6)
             labels[d.get("pci")] = (d.get("label").split(" (")[0] if d.get("label") else
                                     ("Arc Pro B70" if d.get("b70") else f"Intel GPU {i}"))
-    for hm in sorted(Path("/sys/class/hwmon").glob("hwmon*")):
+    for hm in sorted(Path(SYSFS_ROOT, "class", "hwmon").glob("hwmon*")):
         try:
             if (hm / "name").read_text().strip() != "xe":
                 continue
@@ -698,7 +715,7 @@ def power_probe():
             freq = _act_freq(pci)
             maxfreq = None
             for rel in ("tile0/gt0/freq0/max_freq", "tile0/gt0/freq0/rpn_freq"):
-                v = _read_int(Path(f"/sys/bus/pci/devices/{pci}/{rel}"))
+                v = _read_int(Path(f"{SYSFS_ROOT}/bus/pci/devices/{pci}/{rel}"))
                 if v:
                     maxfreq = v
                     break
@@ -736,7 +753,7 @@ def energy_uj(indices):
         return None
     total, idx, found = 0, 0, False
     want = {int(i) for i in indices}
-    for hm in sorted(Path("/sys/class/hwmon").glob("hwmon*")):
+    for hm in sorted(Path(SYSFS_ROOT, "class", "hwmon").glob("hwmon*")):
         try:
             if (hm / "name").read_text().strip() != "xe":
                 continue
@@ -749,20 +766,3 @@ def energy_uj(indices):
                 found = True
         idx += 1
     return total if found else None
-
-
-def vram_probe():
-    """Best real VRAM reading the OS exposes, with its source. None = not exposed."""
-    if IS_WIN:
-        return None
-    for usedp in sorted(glob.glob("/sys/class/drm/card*/device/mem_info_vram_used")):
-        try:
-            used = int(Path(usedp).read_text().strip())
-            totalp = Path(usedp).parent / "mem_info_vram_total"
-            total = int(totalp.read_text().strip()) if totalp.exists() else None
-            return {"used_mib": round(used / 1048576, 1),
-                    "total_mib": round(total / 1048576, 1) if total else None,
-                    "source": "sysfs"}
-        except Exception:
-            continue
-    return None

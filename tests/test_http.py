@@ -24,6 +24,8 @@ try:
 except ImportError:
     from tests import support_env
 
+import fake_host  # tests/fakehw: the fake machine every test runs on
+
 ROOT = support_env.ROOT
 TMP = support_env.TMPROOT
 free_port = support_env.free_port
@@ -148,6 +150,23 @@ class TestServer(unittest.TestCase):
         self.assertIn("scan", body)
         self.assertIn("recipe_notices", body)
         self.assertIsInstance(body["running"], list)
+
+    def test_daemon_sees_the_fake_test_host(self):
+        """The child gets tests/fakehw/sitecustomize.py through PYTHONPATH, so
+        the daemon enumerates the same two fake B70s the parent does — never
+        the cards of whatever machine runs the suite."""
+        code, body = self.get("/api/state")
+        self.assertEqual(code, 200)
+        devices = body["preflight"]["devices"]
+        if fake_host.want_empty():  # B70_TEST_HOST=empty: the no-GPU run
+            self.assertEqual(devices, [])
+            return
+        self.assertEqual([d["pci"] for d in devices],
+                         [pci for pci, _card, _render in fake_host.CARDS])
+        self.assertEqual([d["render"] for d in devices],
+                         [f"/dev/dri/{render}" for _pci, _c, render in fake_host.CARDS])
+        self.assertTrue(all(d["b70"] and d["accessible"] for d in devices), devices)
+        self.assertFalse(any(d["is_display"] for d in devices), devices)
 
 
     def test_get_requires_auth(self):
