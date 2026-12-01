@@ -583,8 +583,10 @@ launches on them are refused with the entry named and its state spelled out
 ("is being stopped and has not exited yet", "could not be stopped and is still
 running"; "still loading" is only for `starting`). Once its container or
 process is gone, any `/api/state`, `/api/servers` or launch reconciles it to
-`stopped` and it stops blocking. The check is one `docker inspect` per socket
-with a 3 s bound, shared by the whole `/api/state` request; a Docker that does
+`stopped` and it stops blocking. The check is one `docker inspect` per socket,
+every socket asked at the same time with one 3 s bound (live engines included), shared
+by the whole `/api/state` request; the GPU attribution asks the sockets the same way, so a
+hung Docker costs `/api/state` a few seconds in total, not seconds per socket or per entry; a Docker that does
 not answer proves nothing, so the entry keeps blocking. After a launcher restart
 such an entry is adopted as `stop_failed` with its `clear_cmd`. `/api/state` and `/api/servers` list such
 entries (`status` `stopping` / `stop_failed`, `phase` the same words) with

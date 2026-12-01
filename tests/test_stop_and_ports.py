@@ -345,6 +345,27 @@ class TestDockerThatDoesNotAnswer(_StopCase):
             http_api.state_response()
             self.assertEqual(len(docker.state_inspects()), 1, docker.lines())
 
+    def test_a_hung_docker_with_live_engines_on_two_daemons_stays_fast_and_live(self):
+        # re-review of #35: a live engine made its socket's inspect wait 10 s, the
+        # sockets were asked one after the other and the GPU attribution asked
+        # again per socket: 16 s with one live engine, 20 s with one per daemon,
+        # past the CLI's 15 s. Now every socket is asked at once with one bound.
+        with _Docker(FAKE_INSPECT="hang", FAKE_HANG="4") as docker, \
+                mock.patch.object(runtime, "STALE_CHECK_S", 0.5, create=True), \
+                mock.patch.object(hardware, "DOCKER_PROBE_S", 0.5, create=True):
+            main = self.container(docker, "live-main-8300", "running", gpus=(2,))
+            exl3 = self.container(docker, "live-exl3-8301", "running", gpus=(3,))
+            for entry, sock in ((main, ""), (exl3, "/run/b70-exl3-docker.sock")):
+                entry.update(native=False, cname=f"b70-{entry['id']}", docker_sock=sock)
+            self._stuck(docker, n=2)
+            started = time.monotonic()
+            state = http_api.state_response()
+            elapsed = time.monotonic() - started
+            self.assertLess(elapsed, 3, f"took {elapsed:.1f} s")
+            by_id = {e["id"]: e for e in state["running"]}
+            for rid in (main["id"], exl3["id"]):  # no answer is unknown, never "exited"
+                self.assertIn(by_id[rid]["status"], runtime.LIVE_STATES)
+
     def test_docker_that_does_not_answer_leaves_entries_blocking(self):
         for broken in ("down", "hang"):
             with self.subTest(broken), \
