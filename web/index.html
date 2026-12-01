@@ -1836,6 +1836,8 @@ async function askForMissingImage(){const ask=S.pullAsk;if(!ask)return;
   const entry=S.servers.find(e=>e.id===ask.rid);const status=entry?entry.status:'';
   if(status!=='starting')S.pullAsk=null;
   if(status!=='exited'||entry.error_code!=='image_not_pulled')return;
+  if(entry.model_id!==S.model||entry.engine!==S.engine){
+    error('action-error',`${entry.error} Select ${entry.model_name||entry.model_id} again and launch to answer.`);return;}
   const verb=entry.copy_from!=null?'Copy':'Download';
   if(!confirm(`${entry.error}\n\n${verb} the engine image now, then launch?`))return;
   try{await api('/api/launch',{...cfg(),pull:true});toast(`${verb} started`);}

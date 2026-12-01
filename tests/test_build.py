@@ -72,6 +72,10 @@ class TestNoRunCanPull(LauncherStateCase):
                 self.assertIn("run", tokens)
                 self.assertEqual(tokens[tokens.index("run") + 1], "--pull=never",
                                  f"{plan['cmd']}")
+                # one `docker`, then at most its socket, then `run`: review of #42
+                # found EXL3 emitting `docker -H … docker run`, which Docker refuses
+                self.assertEqual(tokens.count("docker"), 1, plan["cmd"])
+                self.assertIn(tokens.index("run"), (1, 3), plan["cmd"])
 
     def test_no_builder_writes_a_run_that_could_pull(self):
         offenders = []

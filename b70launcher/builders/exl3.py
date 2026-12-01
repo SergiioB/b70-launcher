@@ -50,7 +50,6 @@ def build_exl3(b):
     common.resolve_kv(b.kv, recipe, ("fp8",), warns,
                       label="--kv (EXL3 serves fp8 KV internally)")
     dsock = recipe.get("docker_sock", "")
-    docker_cmd = ["docker"] + (["-H", f"unix://{dsock}"] if dsock else [])
     if dsock and cfg.get("dry_run"):
         # previews never touch dockerd — bring-up is a launch-time step only
         warns.append("isolated exl3 dockerd auto-starts on launch (needs passwordless sudo)")
@@ -100,7 +99,7 @@ def build_exl3(b):
                      "(served chat KL 0.00099, RL-213); cold prefill ~1.5x slower "
                      "at 8-32K, ~1.3x at 128K+.")
     cname = common.cname_for(model["id"], "exl3", b.port)
-    tokens = docker_cmd + common.run_head(cname) + common.labels_for(cfg, b.port)
+    tokens = common.run_head(cname, dsock) + common.labels_for(cfg, b.port)
     tokens += common.dri_args(b) + [
                "-v", f"{mount_src}:/mnt/exl3model:ro",
                "-p", f"127.0.0.1:{b.port}:{inner_port}",

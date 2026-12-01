@@ -73,11 +73,13 @@ def cname_for(model_id, kind, port):
 PULL_NEVER = "--pull=never"       # needs Docker >= 20.10 on the host
 
 
-def run_head(cname):
-    """The head of every `docker run` this launcher builds: never pull, always
-    remove the container when it exits. Single authority, so a new builder
-    cannot emit a run that downloads."""
-    return ["docker", "run", PULL_NEVER, "--rm", "--name", cname]
+def run_head(cname, docker_sock=""):
+    """The head of every `docker run` this launcher builds, on the daemon at
+    ``docker_sock`` (default: the main one): never pull, always remove the
+    container when it exits. Single authority, so a new builder cannot emit a
+    run that downloads."""
+    return ["docker"] + (["-H", f"unix://{docker_sock}"] if docker_sock else []) + \
+        ["run", PULL_NEVER, "--rm", "--name", cname]
 
 
 def native_path_warning(path, image, label="llama_bin"):

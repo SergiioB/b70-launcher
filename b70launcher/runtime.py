@@ -665,6 +665,11 @@ def _copy_image(entry, image, src_sock, free_gb=None):
                 load.stdin.close()
             except (BrokenPipeError, OSError):
                 broken = True
+            if broken:
+                # nothing reads save's stream any more: with more than a pipe's
+                # worth left it would block on the write forever. load's own
+                # words say why it stopped; save has nothing left to add
+                os.killpg(save.pid, signal.SIGKILL)
             src_rc = save.wait()
             rc = load.wait()
             for reader in readers:

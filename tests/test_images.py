@@ -167,6 +167,10 @@ try:
         state = json.load(stream)
 except Exception:
     state = {}
+# a call writes the state back only if it changed it: a read-only call (an
+# inspect from a state poll) that started before the test changed the store
+# must not put the old store back when it exits
+AS_READ = json.dumps(state, sort_keys=True)
 dae = state.setdefault(sock or "main", {})
 
 # The content identity: what both daemons must agree on after a copy. The ids
@@ -214,8 +218,10 @@ def resolve(ref):
 
 
 def finish(rc=0):
-    with open(STATE, "w") as stream:
-        json.dump(state, stream)
+    if json.dumps(state, sort_keys=True) != AS_READ:
+        with open(STATE + ".tmp" + str(os.getpid()), "w") as stream:
+            json.dump(state, stream)
+        os.replace(STATE + ".tmp" + str(os.getpid()), STATE)   # never seen half-written
     sys.stdout.flush()
     sys.stderr.flush()
     sys.exit(rc)
@@ -388,7 +394,9 @@ class _Docker:
             return
         daemon = state.setdefault(sock or "main", {})
         daemon["images"], daemon["tags"] = {}, {}
-        self.state.write_text(json.dumps(state))
+        tmp = self.state.with_name(self.state.name + ".forget")
+        tmp.write_text(json.dumps(state))
+        os.replace(tmp, self.state)
 
 
 def _wait(predicate, seconds=10):
@@ -983,6 +991,16 @@ class TestLocalCopy(ImageCase):
         self.assertNotIn("Broken pipe", entry["error"])
         self.assertNotEqual(entry["error_code"], "start_failed")
 
+    def test_a_copy_that_fills_the_disk_ends_even_when_save_has_gigabytes_left(self):
+        """Review of #42: once `load` is gone nothing reads `save`'s stream, and a
+        real image is far bigger than a pipe: `save` blocked on its write and the
+        launch sat in "pulling image" until someone stopped it."""
+        rid, docker = self._launch(dict(self.COPY, FAKE_LOAD_RC="1", FAKE_SAVE_BYTES=str(8 << 20)),
+                                   sock=self.SOCK, pull=True)
+        entry = _wait(lambda: self._entry(rid).get("error_code") and self._entry(rid))
+        self.assertIsNotNone(entry, f"the copy never ended: {self._entry(rid).get('pull')}")
+        self.assertEqual(entry["error_code"], "disk_full")
+
     def test_a_cancelled_copy_does_not_say_the_image_was_copied(self):
         rid, docker = self._launch(dict(self.COPY, FAKE_SAVE_CHUNKS="60",
                                         FAKE_SAVE_CHUNK_BYTES=str(1 << 20),
@@ -1257,6 +1275,14 @@ class TestTheMissingImageAsk(unittest.TestCase):
         body = self.body()
         self.assertNotIn("ask.cfg", body, "the ask relaunched with the settings captured at launch")
         self.assertIn("{...cfg(),pull:true}", body)
+
+    def test_a_yes_relaunches_only_the_recipe_it_was_asked_for(self):
+        # review of #42: the selection changed while an EXL3 launch waited for
+        # its daemon; the question named A's image and the yes launched B with
+        # pull:true. The relaunch sends cfg(), so it must be A that is selected.
+        body = self.body()
+        guard = body.split("confirm(", 1)[0]
+        self.assertIn("entry.model_id!==S.model||entry.engine!==S.engine", guard)
 
     def test_the_ask_holds_no_settings_of_its_own(self):
         # only the entry id: settings stored here are exactly what goes stale
