@@ -119,8 +119,11 @@ or an exact log line shows it: `oom` (`memory` is `gpu`, `system` or `unknown`),
 `file_permission`, `gpu_unavailable`, `port_in_use`, `docker_error`,
 `docker_gpu_runtime`, `docker_permission`, `docker_daemon_down`. Anything else is
 `engine_exited` (`engine_stopped` once the engine had been serving) with the tail and
-`b70 logs <id>`. While a container image is being downloaded on a first launch the
-entry is `starting` with `phase` `pulling image` and
+`b70 logs <id>`. An engine image that is not in Docker is never downloaded unasked:
+without `pull: true` the launch answers `409` with code `image_not_pulled` (the image,
+the registry, and the `--pull` command) before anything starts; the isolated EXL3
+dockerd is checked inside the launch and ends the entry with the same code. With
+`pull: true`, while the image downloads the entry is `starting` with `phase` `pulling image` and
 `pull: {image, label, note, pct, layers_done, layers_total, detail, started, finished, free_gb}`
 (`pct` is null until Docker reports progress). `first_load_note` is the engine kind's
 first-load sentence, and `slow_load` — the same four fields, code `load_slow` — is
@@ -385,7 +388,8 @@ recipe default, which is `on` unless the recipe sets `prefix_caching: false`; an
 recipe default), `gpus` (list of ints), `power`, `extra`
 (raw engine flags string), `extra_env` (`NAME=value` lines), `mtp` (bool),
 `use_docker` (bool), `dry_run`, `models_dir`, `harness`, `harness_cmd`,
-`no_test`, and `custom_path` when `model_id` is `"__custom__"`.
+`no_test`, `pull` (download a missing engine image first; default false), and
+`custom_path` when `model_id` is `"__custom__"`.
 
 Native XeStrata also accepts `reasoning_effort` (`none`, `low`, `medium`, `high`, `xhigh`)
 and `vision` (bool). An omitted field preserves the recipe/config default. These overrides

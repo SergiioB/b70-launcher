@@ -44,6 +44,7 @@ TITLES = {
     "sudo_required": "EXL3 needs passwordless sudo",
     "exl3_stack": "The EXL3 Docker daemon did not start",
     "image_missing": "The engine image is not on this computer",
+    "image_not_pulled": "The engine image is not downloaded yet",
     "image_not_found": "The engine image is not on the registry",
     "image_auth": "The registry refused the image download",
     "image_rate_limited": "The registry is limiting downloads",
@@ -188,6 +189,20 @@ def launch_cmd(model_id, engine, *flags, path=None):
     words += ["-e", engine] if engine else []
     words += [str(f) for f in flags]
     return "`" + " ".join(words) + "`"
+
+
+def image_not_pulled(image, model_id, engine):
+    """A launch that needs a multi-GB engine image first. Never a silent pull:
+    the user says yes (`--pull`, the app's button, or the CLI's question)."""
+    first = image.split("/", 1)[0]
+    registry = first if "/" in image and ("." in first or ":" in first or first == "localhost") else "Docker Hub"
+    return LaunchFailure(
+        "image_not_pulled",
+        f"{short_image(image)} is not on this computer. Launching needs it first: a one-time download "
+        f"of several GB from {registry}, the exact pinned version. Nothing was downloaded.",
+        [f"Download it and launch: `b70 launch {model_id} -e {engine} --pull`",
+         "In the app: press Download image and launch."],
+        image=image)
 
 
 def short_image(image):

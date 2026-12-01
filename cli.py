@@ -1413,6 +1413,19 @@ def _wait_ready(c, rid, timeout, quiet=False):
         raise SystemExit(130)
 
 
+def _ask_to_pull(body, g):
+    """A missing engine image is never pulled behind the user's back: on a
+    terminal, show what is missing and ask; scripts need --pull."""
+    if body.get("error_code") != "image_not_pulled" or g.json or not (sys.stdin.isatty() and _TTY):
+        return False
+    _print_failure(body)
+    try:
+        answer = input(f"  {bold('Download the engine image now, then launch?')} [y/N] ")
+    except EOFError:
+        answer = ""
+    return answer.strip().lower() in ("y", "yes", "s", "si", "sí")
+
+
 def cmd_launch(g, a):
     c = daemon_client(g)
     st = c.get("/api/state")
@@ -1525,6 +1538,8 @@ def cmd_launch(g, a):
     if a.dry_run:
         cfg["dry_run"] = True
     cfg["no_test"] = bool(getattr(a, "no_test", False))
+    if getattr(a, "pull", False):
+        cfg["pull"] = True
 
     if attached is not None:
         rid = attached["id"]
@@ -1533,8 +1548,13 @@ def cmd_launch(g, a):
             print(f"{DOT} {bold(rid)} is already loading — waiting for it")
     else:
         try:
-            out = spin_while("preparing launch",
-                             lambda: c.post("/api/launch", cfg, timeout=60))
+            try:
+                out = spin_while("preparing launch", lambda: c.post("/api/launch", cfg, timeout=60))
+            except CliError as first:
+                if not _ask_to_pull(getattr(first, "body", None) or {}, g):
+                    raise
+                cfg["pull"] = True
+                out = spin_while("preparing launch", lambda: c.post("/api/launch", cfg, timeout=60))
         except CliError as exc:
             body = getattr(exc, "body", None) or {}
             if (not body.get("error_code") and not g.json and "not detected" in str(exc).lower()
@@ -2777,6 +2797,8 @@ def build_parser():
                    help="print the resolved launch plan without starting anything")
     s.add_argument("--no-wait", action="store_true",
                    help="return immediately after the launch is accepted")
+    s.add_argument("--pull", action="store_true",
+                   help="download the recipe's pinned engine image first if it is missing (several GB)")
     s.add_argument("--attach", action="store_true",
                    help="if this recipe is already loading, wait for it instead of returning at once")
     s.add_argument("-t", "--timeout", type=int, default=900,

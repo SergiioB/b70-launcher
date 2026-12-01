@@ -176,6 +176,18 @@ def _launch(cfg):
                 launch_errors.gpu_busy(g, device.get('busy_by') or '', owner=owner, stop_id=stop_id,
                                        free_gpus=free, model_id=cfg.get('model_id'), engine=built['engine'],
                                        path=cfg.get('custom_path')), id=built['rid']), 409
+    if (not cfg.get('pull') and not built['native'] and not built.get('docker_sock')
+            and built.get('effective_binary') and not built.get('image_hint')):
+        # never a surprise multi-GB pull: ask first (an isolated EXL3 dockerd
+        # is only up during the launch itself, so it is checked there)
+        try:
+            present = runtime.image_present(built)
+        except launch_errors.LaunchFailure as exc:
+            return launch_errors.error_body(exc, id=built['rid']), 409
+        if not present:
+            return launch_errors.error_body(launch_errors.image_not_pulled(
+                built['effective_binary'], cfg.get('model_id') or cfg.get('model') or '', built['engine']),
+                id=built['rid']), 409
     try:
         rid = runtime.launch(cfg, built)
     except launch_errors.LaunchFailure as exc:

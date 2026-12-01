@@ -176,6 +176,7 @@ b70 launch qwen38-27b --dry-run            # resolved cmd/env/warnings, nothing 
 b70 launch qwen36-35b --no-wait            # fire-and-forget; poll with b70 status
 b70 launch nemotron-35 --timeout 1800      # bigger engines need longer than 900s
 b70 launch qwen36-35b -e vllm --attach     # keep waiting for a launch that is still loading
+b70 launch qwen36-35b -e vllm --pull       # download the pinned engine image first if it is missing
 ```
 
 Flags → API fields (`docs/api.md`): `--ctx`→`ctx` · `--port`→`port` ·

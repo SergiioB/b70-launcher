@@ -1825,7 +1825,12 @@ async function primaryAction(){if(S.request)return;error('action-error','');
   try{S.request=true;renderAction();
     if(S.action==='launch'){
       await api('/api/settings',{open_with:$('client').value});
-      const result=await api('/api/launch',cfg());
+      let result;
+      try{result=await api('/api/launch',cfg());}
+      catch(err){if(err.detail?.error_code!=='image_not_pulled')throw err;
+        // never a surprise download: name the image and ask, like a model download
+        if(!confirm(`${err.detail.error}\n\nDownload the engine image now, then launch?`))throw err;
+        result=await api('/api/launch',{...cfg(),pull:true});}
       if(result.error)throw new Error(result.error);
       toast('Launch started');await poll();}
     else if(S.action==='download'){const seq=S.selection;

@@ -336,9 +336,9 @@ class TestImagePull(LauncherStateCase):
         self.doCleanups()
         super().tearDown()
 
-    def _launch(self, docker_env=None, **built_kw):
+    def _launch(self, docker_env=None, pull=True, **built_kw):
         port = support_env.free_port()
-        cfg = _cfg("le-pull", port)
+        cfg = dict(_cfg("le-pull", port), pull=pull)  # the user said yes (--pull / the app's button)
         built = _built("le-pull", port, **built_kw)
         docker = _Docker(**(docker_env or {}))
         docker.__enter__()
@@ -354,6 +354,15 @@ class TestImagePull(LauncherStateCase):
         """Poll the way the daemon does: only a snapshot turns a dead process into 'exited'."""
         return _wait(lambda: next((e for e in runtime.servers_snapshot()
                                    if e["id"] == rid and e["status"] == "exited"), None), 15)
+
+    def test_missing_image_is_never_pulled_without_consent(self):
+        rid, docker = self._launch(pull=False)
+        entry = _wait(lambda: self._entry(rid).get("error_code") and self._entry(rid), 10)
+        self.assertIsNotNone(entry, "the launch never stopped")
+        self.assertEqual(entry["error_code"], "image_not_pulled")
+        self.assertIn("Nothing was downloaded", entry["error"])
+        self.assertIn("--pull", entry["error_next"][0])
+        self.assertFalse([c for c in docker.called() if c.startswith("pull")])
 
     def test_missing_image_is_pulled_with_visible_progress_then_run(self):
         rid, docker = self._launch()
@@ -616,6 +625,21 @@ class TestGpuProblems(LauncherStateCase):
                 mock.patch.object(http_api.hardware, "CLIENT_CACHE", {"ts": 0}), \
                 mock.patch.object(http_api.hardware, "PREFLIGHT_CACHE", {"ts": 0}):
             return http_api._launch(cfg)
+
+    def test_a_missing_image_is_asked_about_before_anything_starts(self):
+        port = support_env.free_port()
+        cfg, built = _cfg("le-img", port, gpus=(1,)), _built("le-img", port, gpus=(1,))  # card 1 is free
+        with mock.patch.object(http_api.runtime, "image_present", return_value=False), \
+                mock.patch.object(http_api.runtime, "launch") as launch:
+            body, status = self._launch(cfg, built, self._check())
+            self.assertEqual((status, body["error_code"]), (409, "image_not_pulled"))
+            self.assertEqual(body["error_next"][0],
+                             "Download it and launch: `b70 launch qwen36-35b -e openvino --pull`")
+            launch.assert_not_called()
+            launch.return_value = "le-img"
+            body, status = self._launch(dict(cfg, pull=True), built, self._check())
+        self.assertEqual(status, 200, body)
+        launch.assert_called_once()
 
     def test_busy_gpu_names_the_workload_and_a_free_card(self):
         port = support_env.free_port()

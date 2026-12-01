@@ -470,14 +470,11 @@ def _text(value):
     return value if isinstance(value, str) else ""
 
 
-def _ensure_image(entry, built):
-    """The engine image is local, or pull it now with visible progress. An
-    image that is built on this computer (Strata: ``image_hint``) is never
-    pulled: it is refused with its build hint."""
+def image_present(built, sock=None):
+    """True when the build's engine image is in Docker; raises the Docker
+    failure when Docker itself cannot answer."""
     image = built.get("effective_binary")
-    if not image:
-        return
-    sock = entry["docker_sock"]
+    sock = built.get("docker_sock", "") if sock is None else sock
     try:
         found = subprocess.run(docker_cmd(sock) + ["image", "inspect", "--format", "{{.Id}}", image],
                                capture_output=True, text=True, timeout=15)
@@ -487,10 +484,10 @@ def _ensure_image(entry, built):
         raise LaunchFailure(
             "docker_error", f"Docker did not answer when asked about "
                           f"{launch_errors.short_image(image)}.",
-            ["Check Docker: `docker info`.", f"Read the full log: `b70 logs {entry['id']}`."],
+            ["Check Docker: `docker info`."],
             image=image) from exc
     if found.returncode == 0:
-        return
+        return True
     stderr = _text(found.stderr)
     if "No such image" not in stderr and "not found" not in stderr.lower() \
             and "reference does not exist" not in stderr:
@@ -498,12 +495,24 @@ def _ensure_image(entry, built):
         docker = launch_errors.classify_docker(stderr, image=image)
         if docker is not None:
             raise docker
+    return False
+
+
+def _ensure_image(entry, built):
+    """The engine image is local, or pulled now with visible progress — only
+    when the user asked for it (``cfg['pull']``). An image built on this
+    computer (Strata: ``image_hint``) is never pulled: refused with its hint."""
+    image = built.get("effective_binary")
+    if not image or image_present(built, entry["docker_sock"]):
+        return
     if built.get("image_hint"):
         # built here, never pulled (Strata): refuse with the build hint
         raise LaunchFailure(
             "image_missing",
             f"Engine image is not on this machine: {image}. {built['image_hint']}",
             [built["image_hint"]], image=image)
+    if not (entry.get("cfg") or {}).get("pull"):
+        raise launch_errors.image_not_pulled(image, entry.get("model_id") or "", entry.get("engine") or "")
     _pull_image(entry, image)
 
 
