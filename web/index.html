@@ -524,10 +524,23 @@ button.stop:hover:not(:disabled){background:var(--err);color:#fff;border-color:v
     <div class="recipe-notice" id="recipe-notice" hidden></div>
     <div class="meta-row numbers" id="recipe-meta"></div>
     <div id="availability"></div>
+    <div id="download-confirm" class="confirmation" hidden>
+      <h3>Download from this source?</h3>
+      <div id="download-source"></div>
+      <p id="download-space" class="hint numbers"></p>
+      <div class="actions">
+        <button id="confirm-download" type="button">Download files</button>
+        <button id="cancel-confirm" type="button">Cancel</button>
+        <button id="change-folder" type="button">Change folder</button>
+        <a id="download-terms" class="button-link" href="#" target="_blank" rel="noopener" hidden>Open the model page on Hugging Face</a>
+      </div>
+    </div>
+
     <div id="other-sessions" class="other-sessions" hidden></div>
     <section id="session" class="session" hidden aria-labelledby="session-heading"></section>
 
-    <div class="field-label" id="config-heading">Configuration</div>
+    <div id="config-block">
+    <div class="field-label" id="config-heading">Settings</div>
     <div class="fields">
       <div class="field full">
         <label for="context">Context tokens</label>
@@ -540,50 +553,50 @@ button.stop:hover:not(:disabled){background:var(--err);color:#fff;border-color:v
         <select id="gpu"></select>
         <p class="hint" id="gpu-hint"></p>
       </div>
-      <div class="field">
-        <label for="port">Server port</label>
-        <input id="port" type="number" min="1" max="65535" value="8000">
-      </div>
-      <div class="field full">
-        <label for="client">Target application</label>
-        <select id="client"></select>
-        <p class="hint" id="client-hint" hidden></p>
-      </div>
-      <div class="field">
-        <span class="flabel" id="kv-label">KV cache</span>
-        <select id="kv" hidden aria-labelledby="kv-label"></select>
-        <div class="seg" id="kv-pills" role="radiogroup" aria-labelledby="kv-label" data-pill-for="kv"></div>
-      </div>
-      <div class="field">
-        <span class="flabel" id="cache-label">Prefix cache</span>
-        <select id="cache" hidden aria-labelledby="cache-label"></select>
-        <div class="seg" id="cache-pills" role="radiogroup" aria-labelledby="cache-label" data-pill-for="cache">
-          <button type="button" role="radio" data-pill="on" aria-checked="false">On</button>
-          <button type="button" role="radio" data-pill="off" aria-checked="false">Off</button>
-        </div>
-        <p class="hint" id="cache-hint">Off is for testing and benchmarks.</p>
-      </div>
-      <div class="field">
-        <span class="flabel" id="mtp-label">Speculative decoding <span class="hint-inline">· draft model when provided</span></span>
-        <input type="checkbox" id="mtp" checked hidden aria-labelledby="mtp-label">
-        <div class="seg" id="mtp-pills" role="radiogroup" aria-labelledby="mtp-label" data-pill-for="mtp">
-          <button type="button" role="radio" data-pill="true" aria-checked="false">On</button>
-          <button type="button" role="radio" data-pill="false" aria-checked="false">Off</button>
-        </div>
-      </div>
-      <div class="field" id="vision-field" hidden>
-        <span class="flabel" id="vision-label">Vision <span class="hint-inline">· image input</span></span>
-        <input type="checkbox" id="vision" hidden aria-labelledby="vision-label">
-        <div class="seg" id="vision-pills" role="radiogroup" aria-labelledby="vision-label" data-pill-for="vision">
-          <button type="button" role="radio" data-pill="true" aria-checked="false">On</button>
-          <button type="button" role="radio" data-pill="false" aria-checked="false">Off</button>
-        </div>
-      </div>
     </div>
 
     <details id="advanced">
-      <summary>Advanced</summary>
+      <summary>More options <span class="hint-inline" id="advanced-summary"></span></summary>
       <div class="advanced-grid">
+        <div class="field">
+          <label for="port">Server port</label>
+          <input id="port" type="number" min="1" max="65535" value="8000">
+        </div>
+        <div class="field full">
+          <label for="client">Target application</label>
+          <select id="client"></select>
+          <p class="hint" id="client-hint" hidden></p>
+        </div>
+        <div class="field">
+          <span class="flabel" id="kv-label">KV cache</span>
+          <select id="kv" hidden aria-labelledby="kv-label"></select>
+          <div class="seg" id="kv-pills" role="radiogroup" aria-labelledby="kv-label" data-pill-for="kv"></div>
+        </div>
+        <div class="field">
+          <span class="flabel" id="cache-label">Prefix cache</span>
+          <select id="cache" hidden aria-labelledby="cache-label"></select>
+          <div class="seg" id="cache-pills" role="radiogroup" aria-labelledby="cache-label" data-pill-for="cache">
+            <button type="button" role="radio" data-pill="on" aria-checked="false">On</button>
+            <button type="button" role="radio" data-pill="off" aria-checked="false">Off</button>
+          </div>
+          <p class="hint" id="cache-hint">Off is for testing and benchmarks.</p>
+        </div>
+        <div class="field">
+          <span class="flabel" id="mtp-label">Speculative decoding <span class="hint-inline">· draft model when provided</span></span>
+          <input type="checkbox" id="mtp" checked hidden aria-labelledby="mtp-label">
+          <div class="seg" id="mtp-pills" role="radiogroup" aria-labelledby="mtp-label" data-pill-for="mtp">
+            <button type="button" role="radio" data-pill="true" aria-checked="false">On</button>
+            <button type="button" role="radio" data-pill="false" aria-checked="false">Off</button>
+          </div>
+        </div>
+        <div class="field" id="vision-field" hidden>
+          <span class="flabel" id="vision-label">Vision <span class="hint-inline">· image input</span></span>
+          <input type="checkbox" id="vision" hidden aria-labelledby="vision-label">
+          <div class="seg" id="vision-pills" role="radiogroup" aria-labelledby="vision-label" data-pill-for="vision">
+            <button type="button" role="radio" data-pill="true" aria-checked="false">On</button>
+            <button type="button" role="radio" data-pill="false" aria-checked="false">Off</button>
+          </div>
+        </div>
         <div class="field" id="prefill-field" hidden>
           <label for="prefill">Prefill</label>
           <select id="prefill"></select>
@@ -603,23 +616,12 @@ button.stop:hover:not(:disabled){background:var(--err);color:#fff;border-color:v
         </div>
       </div>
     </details>
+    </div>
 
     <details id="cookbook">
       <summary>Recipe details</summary>
       <div id="cookbook-body"></div>
     </details>
-
-    <div id="download-confirm" class="confirmation" hidden>
-      <h3>Download from this source?</h3>
-      <div id="download-source"></div>
-      <p id="download-space" class="hint numbers"></p>
-      <div class="actions">
-        <button id="confirm-download" type="button">Download files</button>
-        <button id="cancel-confirm" type="button">Cancel</button>
-        <button id="change-folder" type="button">Change folder</button>
-        <a id="download-terms" class="button-link" href="#" target="_blank" rel="noopener" hidden>Open the model page on Hugging Face</a>
-      </div>
-    </div>
 
     <div class="primary-zone">
       <div class="primary-row">
@@ -667,6 +669,7 @@ function toast(text){$('toast').textContent=text;$('toast').hidden=false;clearTi
 const model=()=>S.state?.recipes.models.find(m=>m.id===S.model);
 const recipe=()=>model()?.recipes[S.engine];
 const match=()=>S.scan?.matches[S.model]?.[S.engine];
+const gpuWord=n=>`${n} GPU${n===1?'':'s'}`;
 const needsOf=(m,eng)=>(S.scan?.matches[m.id]?.[eng]?.needs)||[];
 const clients=()=>S.state?.clients||{};
 const deviceList=()=>S.state?.preflight.devices||[];
@@ -783,7 +786,7 @@ function diskState(mt,r){mt=mt||{};if(mt.detected)return['ok','Ready on disk'];
    and a missing setting (setup) beats every disk state — the recipe cannot run as-is. */
 function availability(mt,r,m,eng){if(r.operator_hold)return['hold','Held'];
   if(m&&eng&&needsOf(m,eng).length)return['setup','Setup needed'];
-  const cc=cardsCheck(r);if(!cc.enough)return['need',`Needs ${cc.need} GPUs`];
+  const cc=cardsCheck(r);if(!cc.enough)return['need',`Needs ${gpuWord(cc.need)}`];
   return diskState(mt,r);}
 const engineState=(m,eng)=>{const dl=dlFor(m.id,eng);
   if(dl&&ACTIVE_DL.includes(dl.state))return['dlg',dl.state==='downloading'?`${Math.round(dl.pct||0)}%`:'Starting'];
@@ -879,9 +882,6 @@ function renderSelection(){renderLibrary();const m=model(),r=recipe();
     validatedCtx(r)?`<span class="fact"><b>Validated ctx</b> ${fmt(validatedCtx(r))}</span>`:'',
     `<span class="fact"><b>GPUs</b> ${gpuCount(r)}${r.tp>1?' · tensor parallel':gpuCount(r)>1?' · split by layer':''}</span>`,
     r.download?.quant?`<span class="fact"><b>Quant</b> ${esc(shortQuant(r.download.quant))}</span>`:'',
-    (r.spec_tokens||r.draft_model||r.speculative)?`<span class="fact badge" title="Speculative decoding available">Spec decode</span>`:'',
-    r.vision_supported?`<span class="fact badge" title="Vision input supported">Vision</span>`:'',
-    r.power?`<span class="fact"><b>Power hint</b> ~${r.power} W</span>`:''
   ].filter(Boolean).join('');
   renderContext();renderKv();renderPrefill();renderCache();renderMtp();renderVision();renderGpus();renderClients();renderAvailability();renderCookbook();}
 
@@ -959,7 +959,7 @@ function renderGpus(){const r=recipe();if(!r)return;const devices=deviceList();c
   const sig=JSON.stringify([devices.map(d=>[d.label,d.busy,d.busy_by,d.accessible,d.b70,d.pcie]),recipeKey()]);
   const values=gpuChoices(r);const cc=cardsCheck(r);
   if(!values.length||values.every(v=>v.disabled)){S.sig.gpus='';
-    $('gpu').innerHTML=`<option value="" selected>${cc.enough?'No free GPU':`Needs ${need} GPUs`}</option>`;
+    $('gpu').innerHTML=`<option value="" selected>${cc.enough?'No free GPU':`Needs ${gpuWord(need)}`}</option>`;
     $('gpu-hint').textContent=!cc.enough?`This recipe runs on ${need} Arc Pro B70 cards; this computer has ${cc.usable.length} you can use.`
       :'Every card is in use or inaccessible. Stop a session, or free a card from the GPU status above.';return;}
   const draft=S.gpuDraft[recipeKey()];
@@ -1351,7 +1351,7 @@ function renderAction(){const r=recipe();const button=$('primary');
       status=`Ready on ${e.endpoint}`;button.disabled=false;}
     else if(dl&&ACTIVE_DL.includes(dl.state)){text='Downloading';button.disabled=true;status=dlLine(dl);}
     else if(r.operator_hold){text='Launch held';status=r.operator_hold;button.disabled=true;}
-    else if(!cardsCheck(r).enough){const cc=cardsCheck(r);text=`Needs ${cc.need} GPUs`;button.disabled=true;
+    else if(!cardsCheck(r).enough){const cc=cardsCheck(r);text=`Needs ${gpuWord(cc.need)}`;button.disabled=true;
       status=`${cc.usable.length} of ${cc.need} Arc Pro B70 cards found`;}
     else if(mt?.reason?.startsWith('incompatible')&&!r.download?.repo){text='Incompatible';status=mt.reason;button.disabled=true;}
     else if(!mt?.detected&&dl?.state==='done'){text='Checking files';button.disabled=true;status='Download complete. Looking for the new files.';}
@@ -1360,6 +1360,8 @@ function renderAction(){const r=recipe();const button=$('primary');
       status=resume?`${bytes(dl.done)} of ${bytes(dl.total)} already downloaded`
         :`Shows the size and free space before anything downloads${S.scan?.free_gb==null?'':` · ${S.scan.free_gb} GiB free`}`;}
       else{text='Choose model file';S.action='browse';status='No verified download for this recipe';}}
+    else if(needsOf(model(),S.engine).length){text='Finish setup';S.action='needs';
+      status=`Needs ${needsOf(model(),S.engine).map(n=>n.setting).join(', ')} before it can launch`;}
     else if(blockers.length){text='Review setup';status=blockers.join(' ');S.action='setup';}
     else if(!selected.length||selected.some(g=>deviceList()[g]?.busy)){text='No free GPU';button.disabled=true;
       status='Selected card is in use';}
@@ -1368,6 +1370,10 @@ function renderAction(){const r=recipe();const button=$('primary');
       status=`GPU ${selected.join(' + ')} · ${fmt(S.plan?.ctx ?? Number($('context').value))} ctx · port ${$('port').value}`;}}
   button.textContent=S.request?'Working…':text;
   $('launch-status').textContent=status;
+  const ready=Boolean(r)&&Boolean(match()?.detected||currentSession());
+  $('config-block').hidden=!ready;
+  $('primary').hidden=!$('download-confirm').hidden;
+  $('advanced-summary').textContent=r?`· port ${$('port').value} · KV ${$('kv').value||'auto'} · prefix cache ${$('cache').value||'on'}${$('vision-field').hidden?'':` · vision ${$('vision').checked?'on':'off'}`}`:'';
   renderSession();}
 
 async function refreshPlan(){if(!S.model)return;const seq=S.selection;
@@ -1805,7 +1811,7 @@ async function primaryAction(){if(S.request)return;error('action-error','');
       $('confirm-download').disabled=!plan.enough;
       $('download-terms').hidden=!(plan.gated&&plan.repo_url);if(plan.repo_url)$('download-terms').href=plan.repo_url;
       $('confirm-download').textContent=have>0?`Resume · ${bytes(left)}`:`Download ${bytes(plan.size_bytes)}`;
-      $('download-confirm').hidden=false;$('download-confirm').scrollIntoView({block:'center'});
+      $('download-confirm').hidden=false;renderAction();$('download-confirm').scrollIntoView({block:'center'});
       (plan.enough?$('confirm-download'):plan.gated&&plan.repo_url?$('download-terms'):$('change-folder')).focus({preventScroll:true});}
     else if(S.action==='open'){const e=currentSession();if(!e)return;
       if($('client').value==='none'){await copy(e.endpoint);return;}
@@ -1813,6 +1819,7 @@ async function primaryAction(){if(S.request)return;error('action-error','');
         delete S.openFail[e.id];toast(result.opened?`Opened ${clientLabel(result.client)}`:'Endpoint copied');await poll();}
       catch(openError){S.openFail[e.id]=openError.message;await poll();
         error('action-error',`The server is ready on ${e.endpoint}, but opening ${clientLabel($('client').value)} failed: ${openError.message}`);}}
+    else if(S.action==='needs'){showSetup();}
     else if(S.action==='setup'){openDialog('Check launch setup',`<p>${esc($('launch-status').textContent)}</p>
       <p class="hint">The launcher does not change GPU drivers, access groups or power settings.</p>
       <pre>docker info\nls -l /dev/dri</pre>
@@ -1910,12 +1917,12 @@ $('dialog').addEventListener('cancel',e=>{e.preventDefault();
   // Esc closes the in-dialog confirm/plan first; the dialog itself survives
   if(S.dialogKind==='storage'&&(S.stConfirm||S.stPlan)){S.stConfirm=false;S.stPlan=false;renderStorage();return;}
   closeDialog();});
-$('cancel-confirm').onclick=()=>{$('download-confirm').hidden=true;S.downloadPlan=null;};
+$('cancel-confirm').onclick=()=>{$('download-confirm').hidden=true;S.downloadPlan=null;renderAction();};
 $('confirm-download').onclick=async()=>{if(!S.downloadPlan?.enough)return;$('confirm-download').disabled=true;
   try{const result=await api('/api/download',{model_id:S.model,engine:S.engine,confirm:true,
       commits:(S.downloadPlan.groups||[]).map(g=>g.commit)});
     if(result.error)throw new Error(result.error);
-    $('download-confirm').hidden=true;S.downloadPlan=null;await poll();toast('Download started. Speed and time left show above.');}
+    $('download-confirm').hidden=true;S.downloadPlan=null;await poll();toast('Download started. Speed and time left show below the button.');}
   catch(e){$('confirm-download').disabled=false;error('action-error',e.message);}};
 function onConfigChange(){S.selection++;S.gpuDraft[recipeKey()]=$('gpu').value;renderContext();renderAvailability();renderAction();refreshPlan();}
 for(const id of['port','kv','prefill','cache','slots','mtp','vision','extra','extra-env'])$(id).addEventListener('change',()=>{renderAction();refreshPlan();});
