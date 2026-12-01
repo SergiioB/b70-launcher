@@ -830,8 +830,9 @@ def _model_rows(st, matches, only_engine=None, show_held=False):
         eng = rec if rec in pool else pool[0]
         live = any(r.startswith(f"{m['id']}-{e}-") for r in running for e in pool)
         key, label = ("run", "running") if live else _engine_state(st, matches, m, eng)
+        held = [e for e in engs if e not in pool] if show_held else []
         rows.append({"model": m, "family": m.get("family") or m.get("name") or m["id"],
-                     "engines": [eng] + [e for e in pool if e != eng], "engine": eng,
+                     "engines": [eng] + [e for e in pool if e != eng], "engine": eng, "held": held,
                      "key": key, "label": label, "why": recs[eng].get("why") or ""})
     return rows
 
@@ -846,6 +847,25 @@ def _family_groups(rows):
 
 def _state_cell(row):
     return STATE_PAINT[row["key"]](row["label"].ljust(STATE_WIDTH))
+
+
+def _engine_cells(found, row, used):
+    """`exl3 ✓ · llamacpp · vllm (held)`: on-disk and held are words, not only colour,
+    and the list stops with … before it would overflow the terminal."""
+    cells = [(f"{e} ✓", green(f"{e} ✓")) if found.get(e, {}).get("detected") else (e, e)
+             for e in row["engines"]]
+    cells += [(f"{e} (held)", dim(f"{e} (held)")) for e in row.get("held", [])]
+    width = term_width()
+    out, size = [], used
+    for i, (plain, painted) in enumerate(cells):
+        sep = 3 if out else 0
+        rest = 4 if i < len(cells) - 1 else 0  # room for " · …"
+        if width and size + sep + len(plain) + rest > width - 1 and out:
+            out.append("…")
+            break
+        out.append(painted)
+        size += sep + len(plain)
+    return " · ".join(out)
 
 
 def cmd_list(g, a):
@@ -877,13 +897,12 @@ def cmd_list(g, a):
         print(f"\n  {bold(family)}")
         for r in group:
             m = r["model"]
-            engs = " · ".join(green(e) if matches.get(m["id"], {}).get(e, {}).get("detected") else e
-                              for e in r["engines"])
             ctx = human_ctx(validated_ctx(m["recipes"][r["engine"]]))
-            print(f"    {m['id']:<{idw}}  {_state_cell(r)}  {ctx:>7}  {engs}".rstrip())
+            lead = f"    {m['id']:<{idw}}  {_state_cell(r)}  {ctx:>7}  "
+            print(lead + _engine_cells(matches.get(m["id"], {}), r, len(_strip(lead))))
             if r["why"]:
                 print(dim(wrap(r["why"], "      ")))
-    print(f"\n  {dim('ctx = validated context   engines: recommended first, green = on disk')}")
+    print(f"\n  {dim('ctx = validated context   engines: recommended first, ✓ = on disk')}")
     print(f"  {dim('launch one:')} b70 launch <model> [-e engine]   {dim('detail:')} b70 show <model>")
     return 0
 
@@ -1046,9 +1065,26 @@ def _interactive_pick(state, matches, c=None, g=None):
         return model["id"], rec_eng
     if raw.isdigit() and 1 <= int(raw) <= len(row["engines"]):
         return model["id"], row["engines"][int(raw) - 1]
-    if raw in row["engines"]:
-        return model["id"], raw
-    die(f"no engine {raw!r} for {model['id']} (have: {', '.join(row['engines'])})")
+    by_name = {k.lower(): e for e in row["engines"] for k in (e, engine_name(recipes, e))}
+    if raw.lower() in by_name:
+        return model["id"], by_name[raw.lower()]
+    die(f"no engine {raw!r} for {model['id']} (have: "
+        f"{', '.join(engine_name(recipes, e) for e in row['engines'])})")
+
+
+def _wait_detected(c, mid, engine, seconds=60):
+    """After a download, the daemon rescans the model folders; a big folder can take
+    longer than one /api/scan call waits. Poll until the recipe is found, but only
+    when the download actually finished (a declined one returns at once)."""
+    if (c.get("/api/downloads") or {}).get(f"{mid}-{engine}", {}).get("state") != "done":
+        return False
+    deadline = time.time() + seconds
+    while True:
+        if _detect_map(c).get(mid, {}).get(engine, {}).get("detected"):
+            return True
+        if time.time() > deadline:
+            return False
+        time.sleep(1)
 
 
 def _free_engine_port(st, start=8000):
@@ -1194,7 +1230,7 @@ def _interactive_confirm(g, c, st, matches, model, engine, recipe, a):
         print(f"\n  {bold(name)} {dim('·')} {engine_name(recipes, engine)} is not on disk yet.")
         rc = cmd_download(g, argparse.Namespace(model=mid, engine=engine, cancel=False, dry_run=False,
                                                 yes=False, no_wait=False))
-        if rc or not _detect_map(c).get(mid, {}).get(engine, {}).get("detected"):
+        if rc or not _wait_detected(c, mid, engine):
             if not rc:
                 print(f"  {dim('Not launched. When the files are in place:')} b70 launch {mid} -e {engine}")
             raise SystemExit(rc)
@@ -1210,7 +1246,9 @@ def _interactive_confirm(g, c, st, matches, model, engine, recipe, a):
     busy = [cards[i] for i in gpus if cards.get(i, {}).get("busy")]
     if busy:
         held_by = ", ".join(dict.fromkeys(x["busy_by"] or "another program" for x in busy))
-        print(f"  {WARN} {yellow('In use by ' + held_by + '.')} {dim('Press o to pick another GPU or stop it.')}")
+        fix = ("Pick another card with -g, or stop it: b70 stop" if a.gpus
+               else "Press o to pick another GPU, or stop it: b70 stop")
+        print(f"  {WARN} {yellow('In use by ' + held_by + '.')} {dim(fix)}")
     while True:
         raw = _ask(f"  {dim('[Enter = launch, o = options, q = quit]')} ").lower()
         if raw in ("o", "options"):
@@ -2370,7 +2408,7 @@ def cmd_scan(g, a):
         print(table(rows, ["KIND", "NAME", "SIZE", "PATH"], drop=(1,)))
     else:
         print(f"  {dim('no artifacts found under the scan roots')}")
-    print(f"\n  {dim('matched recipes appear as ● detected in:')} b70 list")
+    print(f"\n  {dim('on-disk engines are marked ✓ in:')} b70 list")
     return 0
 
 
@@ -2497,7 +2535,7 @@ complete -F _b70 b70""")
 EPILOG = """\
 quick start
   b70 serve                      start the launcher daemon (auto-starts on demand anyway)
-  b70 list                       models × engines, validated context, detected artifacts
+  b70 list                       models by family: status, validated context, engines, why
   b70 launch qwen38-27b          launch the recommended recipe, wait for serving
   b70 launch qwen38-27b -e llamacpp --ctx 65536 --port 8080
   b70 launch ./model.gguf        serve any artifact from a scan root (auto-detect)
@@ -2563,7 +2601,7 @@ def build_parser():
     s.set_defaults(fn=cmd_down)
 
     s = add("list", aliases=["ls", "recipes"],
-            help="list models × engine recipes")
+            help="list models by family with their engines and status")
     s.add_argument("-e", "--engine", help="only this engine")
     s.set_defaults(fn=cmd_list)
 

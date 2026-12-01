@@ -349,7 +349,7 @@ B70 Launcher is open source under the [MIT License](LICENSE); the repository liv
 Every recipe the windowed app can launch also launches from `b70`, a stdlib-only CLI installed beside it (`~/.local/bin/b70`). It drives the same localhost daemon — no display, no WebKit, fully scriptable on headless hosts and over SSH:
 
 ```sh
-b70 list                          # models × engines, detected artifacts
+b70 list                          # models by family: status, context, engines (✓ = on disk), why
 b70 launch qwen36-35b -e vllm     # launch + wait for the endpoint (or --dry-run / --no-wait)
 b70 launch ./model.gguf           # any artifact under a scan root
 b70 status · b70 monitor          # GPUs, engines, tok/s

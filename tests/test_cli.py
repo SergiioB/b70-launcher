@@ -830,6 +830,21 @@ class TestModelPicker(unittest.TestCase):
         (mid, eng), _ = _run(cli._interactive_pick, ["beta"], self.state, self.matches)
         self.assertEqual((mid, eng), ("beta", "llamacpp"))
 
+    def test_engine_step_accepts_the_name_it_shows(self):
+        for typed in ("llama.cpp", "LLAMACPP"):
+            (mid, eng), _ = _run(cli._interactive_pick, ["alpha", typed], self.state, self.matches)
+            self.assertEqual((mid, eng), ("alpha", "llamacpp"), typed)
+
+    def test_list_cells_mark_disk_and_hold_in_words_and_fit_the_width(self):
+        row = {"engines": ["exl3", "llamacpp"], "held": ["vllm"]}
+        with mock.patch.object(cli, "_NO_COLOR", True), mock.patch.dict(os.environ, {"COLUMNS": "200"}):
+            self.assertEqual(cli._engine_cells({"llamacpp": {"detected": True}}, row, 40),
+                             "exl3 · llamacpp ✓ · vllm (held)")
+        with mock.patch.object(cli, "_NO_COLOR", True), mock.patch.dict(os.environ, {"COLUMNS": "60"}):
+            cut = cli._engine_cells({}, row, 40)
+        self.assertTrue(cut.endswith("…"), cut)
+        self.assertLessEqual(40 + len(cut), 60)
+
     def test_q_quits_and_an_unknown_name_is_refused(self):
         code, _ = _run(cli._interactive_pick, ["q"], self.state, self.matches)
         self.assertEqual(code, 0)
@@ -891,6 +906,22 @@ class TestLaunchSummary(unittest.TestCase):
         self.state["preflight"]["devices"][0].update(busy=True, busy_by="forge-job")
         _, out = self.confirm([""])
         self.assertIn("In use by forge-job", out)
+        self.assertIn("Press o to pick another GPU", out)
+        self.a.gpus = "0"  # -g given: o no longer asks for a card, so do not offer it
+        _, out = self.confirm([""])
+        self.assertIn("Pick another card with -g, or stop it: b70 stop", out)
+        self.assertNotIn("Press o", out)
+
+    def test_the_summary_port_is_the_port_that_launches(self):
+        with mock.patch.object(cli, "_free_engine_port", return_value=8123):
+            res, out = self.confirm([""])
+        self.assertIn("· port 8123?", out)
+        self.assertEqual(self.a.port, 8123)
+
+    def test_end_of_input_and_ctrl_c_exit_130(self):
+        for err in (EOFError, KeyboardInterrupt):
+            code, _ = self.confirm([err()])
+            self.assertEqual(code, 130, err)
 
     def test_setup_needed_stops_with_the_missing_settings(self):
         code, out = self.confirm([], model=self.models["beta"])
@@ -905,7 +936,7 @@ class TestLaunchSummary(unittest.TestCase):
     def test_missing_files_offer_the_download_then_continue(self):
         class Client:
             def get(self, path, timeout=None):
-                return outer.state
+                return {"alpha-exl3": {"state": "done"}} if path == "/api/downloads" else outer.state
         outer = self
         with mock.patch.object(cli, "cmd_download", return_value=0) as dl, \
              mock.patch.object(cli, "_detect_map",
@@ -918,9 +949,13 @@ class TestLaunchSummary(unittest.TestCase):
         self.assertIn("Launch Alpha-7B · EXL3 · GPU 0 · 128K context", out)
 
     def test_a_declined_download_launches_nothing(self):
+        class Client:  # nothing was downloaded, so there is nothing to wait for
+            def get(self, path, timeout=None):
+                return {}
         with mock.patch.object(cli, "cmd_download", return_value=0), \
-             mock.patch.object(cli, "_detect_map", return_value={}):
-            code, out = self.confirm([], engine="exl3", c=object())
+             mock.patch.object(cli, "_detect_map", return_value={}), \
+             mock.patch.object(cli.time, "sleep", side_effect=AssertionError("waited")):
+            code, out = self.confirm([], engine="exl3", c=Client())
         self.assertEqual(code, 0)
         self.assertNotIn("Launch Alpha-7B", out)
 
