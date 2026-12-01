@@ -159,8 +159,11 @@ http.server.ThreadingHTTPServer(('127.0.0.1',port),H).serve_forever()
 
     def test_unknown_download_size_cannot_authorize_transfer(self):
         model = catalog.find_model('qwen36-35b')
-        with mock.patch.object(downloads, 'hf_files', return_value={'config.json': None}):
+        info = {'commit': 'c' * 40, 'gated': False, 'license': None, 'author': 'OpenVINO', 'last_modified': None}
+        with mock.patch.object(downloads, 'hf_repo_info', return_value=info), \
+             mock.patch.object(downloads, 'hf_files', return_value={'config.json': {'size': None, 'sha256': None, 'oid': None}}):
             plan = downloads.plan_download(model, 'openvino')
+        self.assertEqual(plan['error_code'], 'listing')
         self.assertFalse(plan['enough'])
         self.assertIsNone(plan['size_bytes'])
         did, error = downloads.start_download(model, 'openvino', plan)

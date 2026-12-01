@@ -147,6 +147,16 @@ class TestHfHubWalk(LauncherStateCase):
         _, items = self._walk(TMP / "hub5")
         self.assertEqual(items["snapshots"], {})
 
+    def test_partial_hub_snapshot_is_not_a_model(self):
+        """The real case from a B70 desktop: `hf download` stopped after the
+        small files, so the snapshot holds config.json and friends but no
+        weights. It must not read as "On disk"."""
+        hf_snapshot(TMP / "hub-partial", "caveman-so", "caveling-2-mini",
+                    files={"config.json": "blob", "README.md": "blob", "chat_template.jinja": "blob",
+                           "model.safetensors.index.json": "real"})
+        _, items = self._walk(TMP / "hub-partial")
+        self.assertEqual(items["snapshots"], {})
+
     def test_openvino_hf_artifact_classification(self):
         files = {"openvino_language_model.xml": "blob",
                  "openvino_language_model.bin": "blob", "config.json": "blob"}

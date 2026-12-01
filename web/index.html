@@ -345,6 +345,9 @@ dl.spec dd.mono{font-family:var(--mono);font-size:var(--caption)}
 
 /* download confirmation */
 .confirmation{padding:14px;background:var(--raised);border:1px solid var(--input-border);border-radius:10px;margin-block:14px}
+.confirmation h3{margin-block:0 10px}
+.confirmation h4{margin-block:12px 6px;font-size:var(--small);color:var(--muted)}
+.confirmation dl.spec{margin-block-end:10px}
 
 /* primary zone — sticky, never covers content */
 .primary-zone{position:sticky;bottom:0;background:var(--surface);padding-block:14px 2px;margin-block-start:20px;
@@ -607,8 +610,8 @@ button.stop:hover:not(:disabled){background:var(--err);color:#fff;border-color:v
     </details>
 
     <div id="download-confirm" class="confirmation" hidden>
-      <h3>Confirm download</h3>
-      <p id="download-plan" class="numbers wrap"></p>
+      <h3>Download from this source?</h3>
+      <div id="download-source"></div>
       <p id="download-space" class="hint numbers"></p>
       <div class="actions">
         <button id="confirm-download" type="button">Download files</button>
@@ -719,10 +722,23 @@ const selectedGpus=()=>$('gpu').value?$('gpu').value.split(',').map(Number):[];
 const ACTIVE_DL=['queued','resolving','downloading'];
 const dlFor=(modelId,engine)=>S.downloads[`${modelId}-${engine}`]||null;
 function dlLine(dl){if(dl.state!=='downloading')return dl.state==='queued'?'Waiting to start':'Checking the files on Hugging Face';
+  if(dl.note)return`${Math.round(dl.pct||0)}% · ${dl.note}`;
   const parts=[`${Math.round(dl.pct||0)}%`,dl.total?`${bytes(dl.done)} of ${bytes(dl.total)}`:bytes(dl.done)];
   if(dl.speed)parts.push(`${bytes(dl.speed)}/s`);
   if(dl.eta!=null&&dl.speed)parts.push(`about ${elapsed(dl.eta)} left`);
   return parts.join(' · ');}
+function sourceSpec(plan){const groups=plan.groups||[];return groups.map(g=>{const sha=`<code>${esc(g.commit.slice(0,8))}</code>`;
+  const rows=[['From',`<a href="${esc(g.source_url)}" target="_blank" rel="noopener">huggingface.co/${esc(g.repo)}</a>`],
+    ['Publisher',`${esc(g.author)} · on the launcher’s reviewed list`],
+    ['Revision',g.pinned?`${sha} · pinned by the recipe: the exact files it was tested with`
+      :`main → ${sha} · <span class="warning">not pinned by the recipe</span>. This exact commit is fetched.`],
+    ['License',g.license?esc(g.license):'<span class="warning">Not stated. Read the model page before use.</span>'],
+    ['Access',g.gated?'Gated · your Hugging Face token goes to huggingface.co only':'Public · no sign-in needed'],
+    ['Files',`${g.files.length} file${g.files.length===1?'':'s'} · ${bytes(g.size_bytes)}${g.partial_bytes?` · ${bytes(g.partial_bytes)} already on disk`:''}`],
+    ['Check',g.verifiable_files===g.files.length?'Each file must match its Hugging Face hash before it is kept'
+      :`${g.verifiable_files} of ${g.files.length} files have a hash to check`],
+    ['Save to',`<code>${esc(g.dest_dir)}</code>`]];
+  return`${groups.length>1?`<h4>${g.label==='draft'?'Draft model':'Model files'}</h4>`:''}<dl class="spec">${rows.map(([k,v])=>`<dt>${k}</dt><dd>${v}</dd>`).join('')}</dl>`;}).join('');}
 const dlFile=dl=>dl.file?`File ${(dl.files_done||0)+1} of ${dl.files_total||1}: ${dl.file}`:'';
 const recipeKey=()=>`${S.model}:${S.engine}`;
 function cfg(){const g=$('gpu').value;const out={model_id:S.model,engine:S.engine,port:Number($('port').value),
@@ -1365,7 +1381,7 @@ async function poll(){if(S.polled)return;S.polled=true;
   try{const state=await api('/api/state');S.state=state;S.servers=state.running||[];
     const prevDl=S.downloads;S.downloads=await api('/api/downloads');
     for(const[id,d]of Object.entries(S.downloads)){const before=prevDl[id];
-      if(before&&ACTIVE_DL.includes(before.state)&&d.state==='done')toast(`${d.model} downloaded. Launch it when the files are found.`);
+      if(before&&ACTIVE_DL.includes(before.state)&&d.state==='done')toast(`${d.model} downloaded${d.verified_files?`; ${d.verified_files} of ${d.files_total} files match their Hugging Face hashes`:''}. Launch it when the files are found.`);
       if(before&&ACTIVE_DL.includes(before.state)&&d.state==='error')toast(`${d.model} download stopped: ${d.error||'unknown error'}`);}
     $('version').textContent=`v${state.version}`;document.title=`B70 Launcher ${state.version}`;
     error('connection-error','');
@@ -1781,10 +1797,11 @@ async function primaryAction(){if(S.request)return;error('action-error','');
       const plan=await api('/api/download',{model_id:S.model,engine:S.engine,confirm:false});
       if(seq!==S.selection)return;S.downloadPlan=plan;
       const left=plan.remaining_bytes??plan.size_bytes;const have=plan.partial_bytes||0;
-      $('download-plan').textContent=have>0
-        ?`${bytes(have)} of ${bytes(plan.size_bytes)} is already on disk. ${bytes(left)} left to download into ${plan.dest_dir||'an unavailable destination'}.`
-        :`${bytes(plan.size_bytes)} into ${plan.dest_dir||'an unavailable destination'}.${(plan.groups||[]).length>1?` ${plan.groups.length} parts: ${plan.groups.map(g=>g.label).join(', ')}.`:''}`;
-      $('download-space').textContent=plan.error||`${bytes(plan.free_bytes)} free on that disk. When it finishes, Launch recipe is ready.`;
+      $('download-source').innerHTML=sourceSpec(plan);
+      const needs=needsOf(model(),S.engine).map(n=>n.setting).join(', ');
+      $('download-space').textContent=plan.error||`${bytes(plan.free_bytes)} free now, ${bytes(plan.free_after_bytes)} after. ${needs
+        ?`When it finishes, this recipe still needs setup (${needs}) before it can launch.`:'When it finishes, Launch recipe is ready.'}`;
+      $('download-space').className=plan.error?'warning wrap':'hint numbers';
       $('confirm-download').disabled=!plan.enough;
       $('download-terms').hidden=!(plan.gated&&plan.repo_url);if(plan.repo_url)$('download-terms').href=plan.repo_url;
       $('confirm-download').textContent=have>0?`Resume · ${bytes(left)}`:`Download ${bytes(plan.size_bytes)}`;

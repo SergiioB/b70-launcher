@@ -1684,6 +1684,122 @@ def cmd_test(g, a):
     return 0
 
 
+DL_TITLES = {
+    "space": "Not enough disk space", "gated": "This model asks you to accept its terms first",
+    "auth": "Hugging Face sign-in needed", "offline": "No internet connection",
+    "timeout": "Hugging Face stopped answering", "network": "Connection to Hugging Face failed",
+    "tls": "Secure connection failed", "not_found": "Not found on Hugging Face",
+    "rate_limited": "Hugging Face is rate-limiting this connection", "server": "Hugging Face server error",
+    "hold": "Downloads are switched off for this recipe", "unapproved": "Source is not on the reviewed list",
+    "listing": "Hugging Face listing problem", "recipe": "Recipe problem",
+    "disk_full": "The disk filled up", "no_permission": "Cannot write to the download folder",
+    "integrity": "A file failed its integrity check",
+}
+DL_RESUMABLE = {"offline", "timeout", "network", "tls", "rate_limited", "server", "disk_full", "space", "integrity"}
+
+
+def _source_card(model, engine, plan):
+    """Where the bytes come from and where they go — shown before any question."""
+    print(f"\n  {bold('Download ' + model['name'])} {dim('· ' + engine)}\n")
+
+    def row(label, value):
+        print(f"    {dim(f'{label:<10}')} {value}")
+    groups = plan.get("groups") or []
+    for g in groups:
+        if len(groups) > 1:
+            print(f"   {cyan('Draft model' if g['label'] == 'draft' else 'Model files')}")
+        row("From", cyan(g["source_url"]))
+        row("Publisher", f"{g['author']} {dim('·')} {green('on the launcher’s reviewed list')}")
+        short = g["commit"][:8]
+        if g["pinned"]:
+            row("Revision", f"{short} {dim('· pinned by the recipe: the exact files it was tested with')}")
+        else:
+            row("Revision", f"main → {short} {yellow('· not pinned by the recipe')}")
+            row("", dim("this is the latest upload today; the launcher fetches exactly this commit"))
+        row("License", g.get("license") or yellow("not stated — read the model page before use"))
+        if g["gated"]:
+            row("Access", f"{yellow('gated')} {dim('· your Hugging Face token goes to huggingface.co only')}")
+        else:
+            row("Access", f"public {dim('· no sign-in needed')}")
+        files = f"{len(g['files'])} file{'s' if len(g['files']) != 1 else ''} · {_gib(g['size_bytes'])}"
+        if g["partial_bytes"]:
+            files += f" · {_gib(g['partial_bytes'])} already on disk"
+        row("Files", files)
+        checked = g.get("verifiable_files", 0)
+        row("Check", "each file must match its Hugging Face hash before it is kept"
+            if checked == len(g["files"]) else f"{checked} of {len(g['files'])} files have a hash to check")
+        row("Save to", g["dest_dir"])
+        if len(groups) > 1:
+            print()
+    if plan.get("free_bytes") is not None and plan.get("remaining_bytes") is not None:
+        after = plan["free_bytes"] - plan["remaining_bytes"]
+        after_txt = _gib(after) if after >= 0 else red("not enough")
+        row("Disk", f"{_gib(plan['free_bytes'])} free now {dim('→')} {after_txt} free after")
+    print()
+
+
+def _dl_failure(code, message, model_id, engine):
+    """One clear block: what happened, then what to do."""
+    print(f"  {ERR} {bold(red(DL_TITLES.get(code, 'Download failed')))}", file=sys.stderr)
+    for line in textwrap.wrap(message or "", width=max(40, min(term_width(), 100) - 6),
+                              break_long_words=False, break_on_hyphens=False):
+        print(f"    {line}", file=sys.stderr)
+    if code in DL_RESUMABLE:
+        print(f"    {dim('try again:')} b70 download {model_id} -e {engine}", file=sys.stderr)
+
+
+def _space_message(plan):
+    need, free = plan.get("need_bytes") or 0, plan.get("free_bytes") or 0
+    return (f"Needs {_gib(need)} on {plan.get('dest_dir')} ({_gib(plan.get('remaining_bytes'))} plus a 5% margin); "
+            f"{_gib(free)} is free. Free {_gib(max(need - free, 0))} (`b70 storage` lists what uses space), "
+            "or point the download folder at a bigger disk (app: Model folders, or models_dir in settings).")
+
+
+def _watch_download(c, g, did, model, engine):
+    w = Wait(f"downloading {model['name']}").start()
+    d = None
+    try:
+        while True:
+            d = (c.get("/api/downloads") or {}).get(did)
+            if not d:
+                w.done()
+                _dl_failure("network", "The launcher daemon restarted, so this download stopped. "
+                            "Files already saved are kept.", model["id"], engine)
+                return 1
+            if d.get("state") in ("done", "error", "cancelled"):
+                w.done()
+                break
+            if d.get("state") != "downloading":
+                note = d.get("note") or "checking the file list on Hugging Face"
+            else:
+                files = f"file {min(d.get('files_done', 0) + 1, d.get('files_total') or 1)}/{d.get('files_total') or '?'}"
+                note = d.get("note") or " · ".join(x for x in (_dl_note(d), files) if x)
+                note = f"{progress_bar(d.get('pct', 0))} {note}"
+            w.tick(note)
+            time.sleep(1.0)
+    except KeyboardInterrupt:
+        w.done()
+        print(f"\n  {WARN} Stopped watching. The download keeps running in the background.")
+        print(f"    {dim('watch again:')} b70 download {model['id']} -e {engine}")
+        print(f"    {dim('cancel:     ')} b70 download {model['id']} -e {engine} --cancel")
+        return 130
+    if g.json:
+        jprint(d)
+        return 0 if d.get("state") == "done" else 1
+    if d.get("state") == "done":
+        n, v = d.get("files_total") or 0, d.get("verified_files") or 0
+        check = f"{v}/{n} files match their Hugging Face hashes" if v else "size checked"
+        print(f"  {OK} {bold('Downloaded')} {model['name']} {dim('·')} {check}")
+        print(f"    {dim('saved in:')} {d.get('dest', 'your model folder')}")
+        print(f"    {dim('next:    ')} b70 launch {model['id']} -e {engine}")
+        return 0
+    if d.get("state") == "cancelled":
+        print(f"  {WARN} Download cancelled. Files already saved are kept; run the same command to resume.")
+        return 1
+    _dl_failure(d.get("error_code"), d.get("error"), model["id"], engine)
+    return 1
+
+
 def cmd_download(g, a):
     c = daemon_client(g)
     st = c.get("/api/state")
@@ -1698,67 +1814,63 @@ def cmd_download(g, a):
     if not dl.get("repo"):
         die(f"recipe {model['id']}:{engine} has no downloadable artifact",
             hint="point a scan root at a local copy instead: b70 scan --roots")
+    did = f"{model['id']}-{engine}"
     try:
-        plan = c.post("/api/download", {"model_id": model["id"], "engine": engine, "confirm": False}, timeout=60)
-        if a.dry_run and g.json:
+        live = (c.get("/api/downloads") or {}).get(did) or {}
+        if a.cancel:
+            if live.get("state") not in ("queued", "resolving", "downloading"):
+                die(f"no download of {model['id']} is running", hint="see: b70 status")
+            c.post("/api/download/cancel", {"id": did})
+            print(f"  {OK} Cancelling. Files already saved are kept; run `b70 download {model['id']} -e {engine}` to resume.")
+            return 0
+        if live.get("state") in ("queued", "resolving", "downloading") and not a.dry_run:
+            if not g.json:
+                print(f"  {DOT} {model['name']} is already downloading — following it.")
+                print(f"    {dim('from:')} {live.get('source_url') or dl.get('repo')}")
+            return 0 if a.no_wait else _watch_download(c, g, did, model, engine)
+        plan = spin_while("checking the source on Hugging Face",
+                          lambda: c.post("/api/download", {"model_id": model["id"], "engine": engine, "confirm": False}, timeout=60))
+        if g.json and (a.dry_run or not plan.get("enough")):
             jprint(plan)
             return 0 if plan.get("enough") else 1
+        if plan.get("groups"):
+            _source_card(model, engine, plan)
         if not plan.get("enough"):
-            die(plan.get("error") or "Cannot verify download size and free space.")
-        if not g.json:
-            print(f"Download {human_gb(plan['size_bytes'] / 1048576)} to {plan['dest_dir']}; {human_gb(plan['free_bytes'] / 1048576)} free.")
+            code = plan.get("error_code") or ("space" if plan.get("groups") else "listing")
+            _dl_failure(code, _space_message(plan) if code == "space" else plan.get("error"), model["id"], engine)
+            if code == "gated":
+                print(f"    {dim('open:  ')} {plan.get('repo_url')}", file=sys.stderr)
+            return 1
         if a.dry_run:
-            print(f"  {dim('nothing downloaded — to fetch:')} b70 download {model['id']} -e {engine} --yes")
+            print(f"  {dim('Dry run: nothing downloaded. To download:')} b70 download {model['id']} -e {engine}")
             return 0
-        if not getattr(a, "yes", False):
+        if getattr(a, "yes", False):
+            if not g.json:
+                print(f"  {DOT} --yes given: downloading from the link above without asking.")
+        else:
             if not sys.stdin.isatty():
-                die("Download requires --yes when input is not a terminal.")
+                die("Not a terminal, so I can't ask. Read the source above, then add --yes to confirm.")
             try:
-                answer = input("Download these files? [y/N] ")
+                answer = input(f"  {bold('Download from this link?')} [y/N] ")
             except EOFError:
                 answer = ""
-            if answer.strip().lower() not in ("y", "yes"):
+            if answer.strip().lower() not in ("y", "yes", "s", "si", "sí"):
+                print(f"  {dim('Nothing downloaded.')}")
                 return 0
         out = c.post("/api/download", {"model_id": model["id"], "engine": engine, "confirm": True}, timeout=60)
     except CliError as exc:
         die(str(exc))
     if out.get("error"):
-        die(out["error"])
+        _dl_failure(out.get("error_code") or "listing", out["error"], model["id"], engine)
+        return 1
     did = out.get("id")
     if g.json:
         jprint({"id": did, "state": "started"})
-    else:
-        print(f"{OK} download started: {bold(did)}  {dim(dl.get('quant') or '')}")
-        print(f"  {dim('repo:')} {dl.get('repo')}")
     if a.no_wait:
+        if not g.json:
+            print(f"  {OK} Download started in the background. Follow it: b70 download {model['id']} -e {engine}")
         return 0
-    w = Wait(f"downloading {did}").start()
-    terminal = {"done", "error", "cancelled"}
-    try:
-        while True:
-            d = (c.get("/api/downloads") or {}).get(did)
-            if not d:
-                w.done()
-                die("download vanished from tracker")
-            if d.get("state") in terminal:
-                w.done()
-                break
-            note = f"{progress_bar(d.get('pct', 0))} {_dl_note(d)}"
-            w.tick(note)
-            time.sleep(1.0)
-    except KeyboardInterrupt:
-        w.done()
-        print(f"\n{WARN} interrupted — download continues in the daemon ({did})")
-        return 130
-    if g.json:
-        jprint(d)
-        return 0 if d.get("state") == "done" else 1
-    if d.get("state") == "done":
-        print(f"{OK} {bold(did)} downloaded → {d.get('dest', 'scan roots')}")
-        print(f"  {dim('launch it:')} b70 launch {model['id']} -e {engine}")
-        return 0
-    print(f"{ERR} download {d.get('state')}: {d.get('error') or ''}", file=sys.stderr)
-    return 1
+    return _watch_download(c, g, did, model, engine)
 
 
 def _has_display():
@@ -2428,7 +2540,9 @@ def build_parser():
     s.add_argument("model")
     s.add_argument("-e", "--engine", help="engine recipe to download")
     s.add_argument("--no-wait", action="store_true")
-    s.add_argument("--yes", action="store_true", help="confirm download after its size and disk check")
+    s.add_argument("--yes", action="store_true",
+                   help="skip the question; the source, size and disk check are still printed")
+    s.add_argument("--cancel", action="store_true", help="cancel this model's running download (saved files are kept)")
     s.add_argument("-d", "--dry-run", action="store_true",
                    help="show the size and free-space check, download nothing")
     s.set_defaults(fn=cmd_download)
