@@ -233,8 +233,14 @@ def parse_extra_env(cfg, warns):
     return envargs, extra_env
 
 
-def default_gpus(recipe):
-    """GPU selection a recipe implies when the caller doesn't send one."""
+def default_gpus(recipe, preflight=None):
+    """GPU selection a recipe implies when the caller sends no GPU.
+
+    Multi-card intent comes from the recipe (`gpus`/`tp`/dual-card kinds). A
+    single-card recipe gets the machine's default card from `preflight` — the
+    first free B70 that does not drive the desktop (hardware.default_launch_gpus),
+    which is also what the CLI, the picker, the API and the app show. This is the
+    only implementation; there is no per-caller copy."""
     g = recipe.get("gpus")
     if isinstance(g, list) and g and all(isinstance(i, int) and i in (0, 1) for i in g):
         return sorted(set(g))
@@ -243,17 +249,13 @@ def default_gpus(recipe):
         return list(range(min(tp, 2)))
     if recipe.get("kind") == "vllm-tp2":
         return [0, 1]
-    return [0]
+    return hardware.default_launch_gpus((preflight or {}).get("devices") or []) or [0]
 
 
 # how many cards each kind can actually use (audit M5: honest messages)
 MAX_GPUS = {"ovms": 1, "exl3": 1, "vllm": 2, "vllm-tp2": 2, "vllm-arext": 1,
             "vllm-mtp": 1, "vllm-dflash": 1, "vllm-autoround": 2,
             "gguf": 2, "gguf-tiered": 2, "xestrata": 2, "strata": 2, "strata-hy4": 2}
-
-# headroom left on top of the measured desktop VRAM when a selected card also
-# drives the display (compositor bursts, video decode, another login session)
-DESKTOP_HEADROOM_MIB = 1024
 
 
 def gmu_str(b, gmu):
@@ -302,8 +304,13 @@ class Bld:
         if not 512 <= self.ctx <= max_ctx:
             raise BuildError(f"Context must be between 512 and {max_ctx} tokens (got {self.ctx}).")
         gpus = cfg.get("gpus")
+        # the machine decides when the caller did not: one policy for the CLI,
+        # the picker, the API default and the app
+        preflight = hardware.hardware_preflight() if not IS_WIN else {"devices": []}
         if gpus is None:
-            gpus = default_gpus(recipe)
+            gpus = default_gpus(recipe, preflight)
+        self.preflight = preflight
+        devices = preflight["devices"]
         if not isinstance(gpus, list) or not gpus or len(gpus) != len(set(map(str, gpus))) \
                 or any(type(g) is not int or not 0 <= g < 8 for g in gpus):
             raise BuildError("Select one or more distinct GPU indices (0-7).")
@@ -347,9 +354,6 @@ class Bld:
                          "every turn re-reads the whole prompt.")
         self.env = {}
         self.native = False
-        preflight = hardware.hardware_preflight() if not IS_WIN else {"devices": []}
-        self.preflight = preflight
-        devices = preflight["devices"]
         if devices and any(g >= len(devices) for g in self.gpus):
             raise launch_errors.gpu_missing(max(self.gpus), len(devices))
         selected = [devices[g] for g in self.gpus if g < len(devices)]
@@ -369,27 +373,33 @@ class Bld:
             if g >= len(devices):
                 continue
             d = devices[g]
-            if d.get("is_display") or (d.get("desktop_vram_mib") or 0) >= hardware.DESKTOP_VRAM_BUSY_MIB:
+            if hardware.drives_display(d):
                 self.display_gpus.append((g, d))
         if self.display_gpus:
             desk = max((d.get("desktop_vram_mib") or 0) for _g, d in self.display_gpus)
             total = next((d.get("vram_total_mib") for _g, d in self.display_gpus
                           if d.get("vram_total_mib")), None)
-            # leave the measured desktop footprint plus a reserve untouched:
-            # gmu is a fraction of total VRAM the engine may take
-            cap = (1 - (desk + DESKTOP_HEADROOM_MIB) / total) if total else 0.85
-            self.gmu_cap = max(0.50, min(round(cap, 2), 0.95))
-            cards = "; ".join(
-                f"GPU {g} drives the desktop ({(d.get('desktop_vram_mib') or 0):.0f} MiB "
-                "desktop VRAM detected)" for g, d in self.display_gpus)
-            adjustments = [f"engine VRAM budget capped at {self.gmu_cap:.2f}"]
+            self.gmu_cap = hardware.gmu_cap(desk, total)
+            adjustments = []
             # a manually forced ctx is an explicit override — warn, don't shrink it
             safe = recipe.get("ctx_safe")
             if self.ctx_source != "manual override" and safe and self.ctx > safe:
                 adjustments.append(f"context stepped down {self.ctx:,} → {safe:,}")
                 self.ctx = safe
                 self.ctx_source = "display-card safe preset"
-            warns.append(cards + " — " + " and ".join(adjustments) + ".")
+            # when the capped budget is below what the recipe was tuned for, the
+            # warning says so and names the free card that does not drive a
+            # display (one sentence, also used by `b70` and the app)
+            fit = hardware.display_headroom_warning(recipe, self.ctx, self.gpus, devices)
+            if fit:
+                step = f"{adjustments[0][0].upper()}{adjustments[0][1:]}" if adjustments else ""
+                warns.append(fit + (f" {step}." if step else ""))
+            else:
+                cards = "; ".join(
+                    f"GPU {g} drives the desktop ({(d.get('desktop_vram_mib') or 0):.0f} MiB "
+                    "desktop VRAM detected)" for g, d in self.display_gpus)
+                warns.append(cards + " — " + " and ".join(
+                    [f"engine VRAM budget capped at {self.gmu_cap:.2f}"] + adjustments) + ".")
         # power is advisory only: never applied, only warned against the cap
         watts = recipe.get("power")
         if watts:

@@ -211,6 +211,100 @@ def pcie_link(pci, sysfs_root="/sys", overrides=None):
 
 
 DESKTOP_VRAM_BUSY_MIB = 512  # desktop VRAM at/above this marks a desktop card
+# headroom left on top of the measured desktop VRAM when a selected card also
+# drives the display (compositor bursts, video decode, another login session)
+DESKTOP_HEADROOM_MIB = 1024
+
+
+def drives_display(device):
+    """Whether this card drives the desktop: a connected DRM connector, or a
+    desktop client holding enough VRAM on it (the fallback when the connector
+    status is not readable)."""
+    return bool(device.get("is_display")) or \
+        (device.get("desktop_vram_mib") or 0) >= DESKTOP_VRAM_BUSY_MIB
+
+
+def default_launch_gpus(devices):
+    """The card a single-card recipe gets when the caller sends no GPU.
+
+    The first free, accessible B70 that does not drive the display; a display
+    card only when it is the only free one. Every caller — the CLI default, the
+    interactive picker, the API when no ``gpus`` are sent, and the app's
+    preselected card — reads this, so the choice is made in one place."""
+    free = [i for i, d in enumerate(devices or [])
+            if d.get("b70") and d.get("accessible") and not d.get("busy")]
+    free.sort(key=lambda i: drives_display(devices[i]))  # stable: index order on ties
+    return free[:1]
+
+
+def gmu_cap(desktop_mib, total_mib):
+    """``--gpu-memory-utilization`` ceiling on a card that also drives the
+    desktop: the measured desktop footprint plus ``DESKTOP_HEADROOM_MIB``
+    stays untouched, clamped to a range an engine can still use."""
+    cap = (1 - ((desktop_mib or 0) + DESKTOP_HEADROOM_MIB) / total_mib) if total_mib else 0.85
+    return max(0.50, min(round(cap, 2), 0.95))
+
+
+def display_headroom(recipe, ctx, gpus, devices):
+    """What the desktop reserve costs a launch on a card that drives it.
+
+    ``None`` unless the selection is a single card that drives the desktop
+    (multi-card launches keep the behaviour they had). Otherwise the facts the
+    launcher actually has — no KV-cache formula is invented: the measured
+    desktop VRAM, the card's VRAM, the recipe's own ``gmu`` budget and the
+    capped fraction. ``fits`` is false when the capped budget is below the
+    budget the recipe was tuned for."""
+    devices = devices or []
+    selected = {g for g in (gpus or []) if type(g) is int}
+    if len(selected) != 1:
+        return None
+    display = [(g, devices[g]) for g in sorted(selected)
+               if 0 <= g < len(devices) and drives_display(devices[g])]
+    if not display:
+        return None
+    gpu, dev = display[0]
+    try:
+        recipe_gmu = float((recipe or {}).get("gmu") or 0.90)
+    except (TypeError, ValueError):
+        recipe_gmu = 0.90
+    total = dev.get("vram_total_mib") or 0
+    desk = dev.get("desktop_vram_mib") or 0
+    cap = gmu_cap(desk, total)
+    free = [i for i, other in enumerate(devices)
+            if i not in selected and other.get("b70") and other.get("accessible")
+            and not other.get("busy") and not drives_display(other)]
+    return {"gpu": gpu, "desktop_mib": desk, "total_mib": total, "cap": cap,
+            "budget_mib": cap * total, "recipe_mib": recipe_gmu * total,
+            "recipe_gmu": recipe_gmu, "ctx": ctx,
+            "fits": not total or cap * total >= recipe_gmu * total,
+            "free": free[0] if free else None}
+
+
+def display_headroom_warning(recipe, ctx, gpus, devices):
+    """One sentence for the plan warnings, ``b70`` and the app, shown before a
+    launch on a card that drives the desktop when the reserve leaves less VRAM
+    than the recipe was tuned for: the context may not fit, and here is the
+    free card to use instead.
+
+    ``None`` when the selection is not on a display card, or when the reserve
+    leaves the recipe's own budget intact."""
+    info = display_headroom(recipe, ctx, gpus, devices)
+    if not info or info["fits"]:
+        return None
+    out = (f"GPU {info['gpu']} drives the desktop ({info['desktop_mib']:.0f} MiB desktop VRAM "
+           f"in use): after the reserve only {info['cap']:.2f} of {info['total_mib']:,.0f} MiB "
+           f"({info['budget_mib']:,.0f} MiB) is left for the engine, below this recipe's "
+           f"{info['recipe_gmu']:.2f} budget ({info['recipe_mib']:,.0f} MiB)")
+    if info["ctx"]:
+        out += f", so its {int(info['ctx']):,} context may not fit"
+    else:
+        out += ", so its context may not fit"
+    if info["free"] is not None:
+        out += (f". GPU {info['free']} does not drive a display — launch there with "
+                f"-g {info['free']}.")
+    else:
+        out += ". No other card is free right now — free one and launch there with -g <n>."
+    return out
 
 
 def _card_connectors(sysfs, card):
@@ -623,15 +717,10 @@ def enrich_busy(preflight, owned_gpus=(), owned_cnames=(), owned_pids=()):
         devices.append(d)
     out["devices"] = devices
     out["foreign"] = list(foreign_map.values())
-    # default launch card: first free accessible B70 (contract /api/state),
-    # preferring a card that does not drive the desktop
-    free = [i for i, d in enumerate(devices) if d.get("b70") and d.get("accessible") and not d.get("busy")]
-    free.sort(key=lambda i: bool(devices[i].get("is_display")))
+    # default launch card: a free accessible B70 that does not drive the
+    # desktop, from the one selection policy every caller shares
     dflt = dict(out.get("default") or {})
-    if free:
-        dflt["gpus"] = [free[0]]
-    else:
-        dflt["gpus"] = []
+    dflt["gpus"] = default_launch_gpus(devices)
     out["default"] = dflt
     return out
 

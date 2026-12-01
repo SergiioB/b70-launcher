@@ -198,8 +198,18 @@ to off and says why in the warnings; `--cache on` forces it back on, with a
 warning.
 
 GPU defaulting follows the recipe: `gpus`/`tp`/dual-card kinds send `[0,1]`,
-everything else `[0]`. `--gpus` accepts card numbers (`0`, `1`, `0,1`, `2,3` on a
-four-card host; 0-7) or `both`. Multi-card launches warn when the cards sit on
+everything else the machine's default card — the first free B70 that does not
+drive the desktop, so a monitor on GPU 0 no longer sends a single-card launch
+there; the desktop card is used only when it is the only free one. The CLI
+default, the interactive picker and the app's preselected card are that same
+choice. Pressing `o` in the picker shows
+which card drives the display. `--gpus` accepts card numbers (`0`, `1`, `0,1`,
+`2,3` on a four-card host; 0-7) or `both`. Launching on a display card caps
+`--gpu-memory-utilization` to leave the desktop's VRAM plus ~1 GiB untouched
+and, when that cap leaves less than the recipe was tuned for, prints one
+warning before the launch starts: the desktop VRAM in use, that the recipe's
+context may not fit, and the free card to use instead (`-g 1`). An explicit
+`--ctx` is never lowered. Multi-card launches warn when the cards sit on
 different or narrow PCIe links (see `pcie_links` in `docs/api.md`).
 
 A launch waits until the daemon reports the engine's `/v1/models` answering

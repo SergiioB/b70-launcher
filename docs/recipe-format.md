@@ -90,7 +90,7 @@ current UI.
 | `image` | container image (ignored when a `llama_bin` native path exists) |
 | `ctx` | default context; clamped by `ctx_max` |
 | `ctx_max` | hard ceiling; user ctx above it is clamped with a warning |
-| `ctx_safe` | context the UI preselects ("Safe" preset); falls back to `ctx` when absent. Also the step-down target when a launch selects a GPU that drives the desktop: a non-explicit `ctx` above `ctx_safe` is reduced to it with a warning, and `--gpu-memory-utilization` is capped to leave the detected desktop VRAM plus ~1 GiB headroom (an explicit `ctx` override is kept and only warned about) |
+| `ctx_safe` | context the UI preselects ("Safe" preset); falls back to `ctx` when absent. Also the step-down target when a launch selects a GPU that drives the desktop: a non-explicit `ctx` above `ctx_safe` is reduced to it with a warning, and `--gpu-memory-utilization` is capped to leave the detected desktop VRAM plus ~1 GiB headroom (an explicit `ctx` override is kept and only warned about). When that cap lands below the recipe's own `gmu` budget, the plan warns that the context may not fit and names a free card that does not drive the display |
 | `ctx_note` | context hint line under the context field; used as the `ctx_source` label when no on-disk `config.json` value wins |
 | `vision_supported` | whether the recipe may serve image inputs (currently `vllm-native`, `xestrata`). `vllm-native`: caller `vision: true` drops `--language-model-only`, adds `--limit-mm-per-prompt {"image":4}`, and defaults `ctx` to the recipe's vision envelope |
 | `vision` | recipe default for the vision toggle; `false` keeps text-only launches for maximum context |
