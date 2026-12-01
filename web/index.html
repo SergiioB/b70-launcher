@@ -694,7 +694,8 @@ const FAMILY_RE=/^([A-Za-z]+)([-\s]?)(\d+(?:\.\d+)?)(?!\d*(?:\.\d+)?[BbMm]\b)/;
 function familyOf(m){if(m.family)return m.family;const name=String(m.name||m.id||'');
   const x=name.match(FAMILY_RE);if(x)return x[2]?`${x[1]} ${x[3]}`:`${x[1]}${x[3]}`;
   return name.split(/[-\s]/)[0]||name;}
-function shortName(m){const name=String(m.name||m.id||'');if(m.family)return name;
+function shortName(m){const name=String(m.name||m.id||'');
+  if(m.family)return name.startsWith(m.family)?name.slice(m.family.length).replace(/^[-\s]+/,'')||name:name;
   const x=name.match(FAMILY_RE);const rest=(x?name.slice(x[0].length):name.slice(familyOf(m).length)).replace(/^[-\s]+/,'');
   return rest||name;}
 const ENG_ICON={openvino:'eng-ovms.svg',vllm:'eng-vllm.svg',llamacpp:'eng-llamacpp.svg',exl3:'eng-exl3.svg'};
@@ -852,7 +853,7 @@ function renderSelection(){renderLibrary();const m=model(),r=recipe();
   const img=document.createElement('img');
   img.src=`/assets/${prov.logo}`;img.alt='';img.className='head-logo';
   h1.append(img,document.createTextNode(m.name));
-  $('recipe-purpose').textContent=m.arch||m.subtitle||'';
+  $('recipe-purpose').textContent=[m.arch||m.subtitle,r.why].filter(Boolean).join(' · ');
   renderEngineSwitch();
   const notice=S.state?.recipe_notices?.[`${S.model}:${S.engine}`];
   $('recipe-notice').hidden=!notice;

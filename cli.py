@@ -850,6 +850,8 @@ def cmd_show(g, a):
             ctx_parts.append(f"recipe default {human_ctx(rec['ctx'])}")
         if rec.get("ctx_max"):
             ctx_parts.append(f"max {human_ctx(rec['ctx_max'])}")
+        if rec.get("why"):
+            print(f"    {rec['why']}")
         print(f"    kind {rec.get('kind', eng)} · " + " · ".join(ctx_parts)
               + (f" · ~{rec['power']}W" if rec.get("power") else ""))
         for note in (rec.get("ctx_note"), rec.get("perf")):

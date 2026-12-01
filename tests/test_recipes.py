@@ -96,8 +96,39 @@ class TestCatalogUpdates(support_env.LauncherStateCase):
         r = catalog.find_model('qwen38-27b-sc5')['recipes']['exl3']
         self.assertEqual(r['prefill_options'], ['int8'])
 
-if __name__ == '__main__':
-    unittest.main()
+
+    def test_family_and_why_merge_only_as_strings(self):
+        catalog.apply_recipe_doc({'catalog_ver': '2099-01-01', 'models': [{'id': 'qwen38-27b', 'family': 'Qwen3.8-27B-X',
+                                  'recipes': {'exl3': {'why': 'Plain words', 'recipe_ver': '2099-01-01'}}}]})
+        model = catalog.find_model('qwen38-27b')
+        self.assertEqual((model['family'], model['recipes']['exl3']['why']), ('Qwen3.8-27B-X', 'Plain words'))
+        catalog.apply_recipe_doc({'catalog_ver': '2099-01-02', 'models': [{'id': 'qwen38-27b', 'family': ['x'],
+                                  'recipes': {'exl3': {'why': 7, 'recipe_ver': '2099-01-02'}}}]})
+        model = catalog.find_model('qwen38-27b')
+        self.assertEqual((model['family'], model['recipes']['exl3']['why']), ('Qwen3.8-27B-X', 'Plain words'))
+
+
+class TestCatalogPlainWords(unittest.TestCase):
+    """xecores.com and the app group by family and explain each variant in one
+    plain line, so every shipped model and recipe must carry them."""
+
+    def test_every_model_has_a_family_and_every_recipe_a_why(self):
+        doc = json.loads((support_env.ROOT / 'recipes.json').read_text())
+        for m in doc['models']:
+            self.assertIsInstance(m.get('family'), str, m['id'])
+            for eng, r in m['recipes'].items():
+                why = r.get('why')
+                self.assertIsInstance(why, str, f"{m['id']}:{eng}")
+                self.assertLessEqual(len(why), 80, f"{m['id']}:{eng}")
+                for jargon in ('CUTLASS', 'ESIMD', 'DSpark', 'SDPA', 'mbt', 'gmu'):
+                    self.assertNotIn(jargon, why, f"{m['id']}:{eng}")
+
+    def test_default_context_stays_in_the_validated_window(self):
+        """A default above ctx_safe is only allowed where the recipe says why;
+        Flash-Next XeStrata shipped 350K (YaRN, unvalidated) as its default."""
+        doc = json.loads((support_env.ROOT / 'recipes.json').read_text())
+        fx = next(m for m in doc['models'] if m['id'] == 'qwen38-flashnext')['recipes']['xestrata']
+        self.assertEqual((fx['ctx'], fx['ctx_safe']), (262144, 262144))
 
 
 class TestFirstRunDefault(unittest.TestCase):
@@ -115,3 +146,7 @@ class TestFirstRunDefault(unittest.TestCase):
         b70 = [{"vram_total_mib": 32656, "b70": True}]
         got = hardware.best_default(b70, b70)
         self.assertEqual((got["model_id"], got["engine"]), ("qwen38-27b", "exl3"))
+
+
+if __name__ == '__main__':
+    unittest.main()
