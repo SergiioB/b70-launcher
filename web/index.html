@@ -1827,16 +1827,18 @@ async function viewAnswer(entry){const t=entry.test||{};
 /* A launch that stopped because its engine image is not on this computer asks
    here, with the same numbers a yes commits to: never a silent multi-GB pull.
    The question comes from the entry (not from /api/launch) when the isolated
-   EXL3 daemon was not up yet, so the answer relaunches with the settings that
-   were accepted a moment ago and `pull: true`. */
+   EXL3 daemon was not up yet, so the answer relaunches with the settings the app
+   shows now and `pull: true`. "starting" is the only state still worth waiting
+   for: every other outcome clears the ask here, because one left set relaunched
+   this recipe with the settings captured at launch time the next time an entry
+   with the same id exited for a missing image. */
 async function askForMissingImage(){const ask=S.pullAsk;if(!ask)return;
-  const entry=S.servers.find(e=>e.id===ask.rid);
-  if(!entry||entry.status==='running'){S.pullAsk=null;return;}
-  if(entry.status!=='exited'||entry.error_code!=='image_not_pulled')return;
-  S.pullAsk=null;
+  const entry=S.servers.find(e=>e.id===ask.rid);const status=entry?entry.status:'';
+  if(status!=='starting')S.pullAsk=null;
+  if(status!=='exited'||entry.error_code!=='image_not_pulled')return;
   const verb=entry.copy_from!=null?'Copy':'Download';
   if(!confirm(`${entry.error}\n\n${verb} the engine image now, then launch?`))return;
-  try{await api('/api/launch',ask.cfg);toast(`${verb} started`);}
+  try{await api('/api/launch',{...cfg(),pull:true});toast(`${verb} started`);}
   catch(err){error('action-error',err.message);}}
 
 /* ---------- primary action flow ---------- */
@@ -1855,8 +1857,8 @@ async function primaryAction(){if(S.request)return;error('action-error','');
       if(result.error)throw new Error(result.error);
       // an isolated EXL3 daemon is only up during a launch, so a missing image
       // can only be asked about once the entry says so: poll() asks then, and
-      // relaunches with exactly the settings accepted here
-      if(result.id)S.pullAsk={rid:result.id,cfg:{...cfg(),pull:true}};
+      // relaunches with the settings the app shows at that moment
+      if(result.id)S.pullAsk={rid:result.id};
       toast('Launch started');await poll();}
     else if(S.action==='download'){const seq=S.selection;
       const plan=await api('/api/download',{model_id:S.model,engine:S.engine,confirm:false});

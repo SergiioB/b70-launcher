@@ -100,7 +100,7 @@ def build_exl3(b):
                      "(served chat KL 0.00099, RL-213); cold prefill ~1.5x slower "
                      "at 8-32K, ~1.3x at 128K+.")
     cname = common.cname_for(model["id"], "exl3", b.port)
-    tokens = docker_cmd + ["run", "--rm", "--name", cname] + common.labels_for(cfg, b.port)
+    tokens = docker_cmd + common.run_head(cname) + common.labels_for(cfg, b.port)
     tokens += common.dri_args(b) + [
                "-v", f"{mount_src}:/mnt/exl3model:ro",
                "-p", f"127.0.0.1:{b.port}:{inner_port}",

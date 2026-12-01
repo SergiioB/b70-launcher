@@ -12,7 +12,7 @@ from . import common
 
 
 def _docker_run(b, cname):
-    return ["docker", "run", "--rm", "--name", cname] + common.labels_for(b.cfg, b.port)
+    return common.run_head(cname) + common.labels_for(b.cfg, b.port)
 
 
 def _patch_steps(tokens, patches_dir, wanted):

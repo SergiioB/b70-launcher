@@ -305,6 +305,31 @@ def image_copy_failed(image, sock="", detail="", unverified=False, model_id="", 
                          unverified=bool(unverified), detail=detail)
 
 
+def image_copy_unpinned(image, sock="", model_id="", engine="", path=None):
+    """A copy out of the main Docker store was asked for, but the reference pins
+    no digest, so no copy can exist.
+
+    ``docker save | docker load`` keeps no digest: the copy is named by a tag
+    derived from the pinned digest (``images.local_tag``) and proved against it.
+    A tag-only reference would be copied, get no such name, and then be absent
+    from the store the run names — which is exactly the download this path
+    exists to prevent. Refused instead, before anything is streamed."""
+    label = short_image(image)
+    cmd = launch_cmd(model_id, engine, "--pull", path=path)
+    target = f"unix://{sock}" if sock else "the Docker daemon"
+    message = (f"{label} pins no digest, so it cannot be copied into the isolated "
+               "daemon's store: a copy keeps no digest, and the launcher names a copy by "
+               "the digest it was proved against. Nothing was copied and nothing was "
+               "downloaded.")
+    steps = [f"Pin the digest in the recipe's image (`repo:tag@sha256:…`) and launch again.",
+             f"Or copy it by hand: `docker save {image} | docker -H {target} load` — the "
+             "launcher still will not run it under a name it cannot check.",
+             f"Or download it into that store instead (a download, not a copy): {cmd}" if cmd
+             else "Or download it into that store instead: launch again with `--pull`."]
+    return LaunchFailure("image_copy_failed", message, steps, image=image, socket=sock,
+                         pinned=False, detail="the image reference pins no digest")
+
+
 def disk_low(image, facts, model_id="", engine="", path=None, target_sock="",
              override_flag="--pull-anyway"):
     """The estimate would leave the store too full: refuse the pull and say by

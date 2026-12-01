@@ -50,6 +50,39 @@ class TestBoltSampling(LauncherStateCase):
                     self.assertEqual(tokens[tokens.index(flag) + 1], value)
 
 
+class TestNoRunCanPull(LauncherStateCase):
+    """Docker's default is to download an image a `run` names. Every launch here
+    names an image it has already checked, copied and proved, and the launch's
+    own question is the only way one arrives: `--pull=never` makes a missing
+    image fail the run instead of downloading up to 32 GB behind the user's back
+    — and a `b70-local/…` name would otherwise resolve on Docker Hub, where
+    anyone may register that namespace."""
+
+    # one recipe per builder that emits a `docker run` (strata and strata-hy4
+    # are covered by their own command-shape tests: they need a checkout)
+    CASES = (("nemotron-35", "vllm"), ("qwen36-35b", "llamacpp"),
+             ("qwen36-35b", "openvino"), ("qwen38-27b-sc5", "exl3"))
+
+    def test_every_builder_run_refuses_to_pull(self):
+        for model_id, engine in self.CASES:
+            with self.subTest(engine=engine):
+                plan = builders.build(cfg(model_id=model_id, engine=engine))
+                self.assertIsNone(plan.get("error"), plan.get("error"))
+                tokens = plan["tokens"]
+                self.assertIn("run", tokens)
+                self.assertEqual(tokens[tokens.index("run") + 1], "--pull=never",
+                                 f"{plan['cmd']}")
+
+    def test_no_builder_writes_a_run_that_could_pull(self):
+        offenders = []
+        for path in sorted((paths.HERE / "b70launcher" / "builders").glob("*.py")):
+            for line in path.read_text(encoding="utf-8").splitlines():
+                if '"run"' in line and "run_head(" not in line and "PULL_NEVER" not in line:
+                    offenders.append(f"{path.name}: {line.strip()}")
+        self.assertEqual(offenders, [],
+                         "a docker run that could download the image: %s" % offenders)
+
+
 class TestBuildLlamaCppDocker(LauncherStateCase):
 
     def test_kv_map_all_options(self):

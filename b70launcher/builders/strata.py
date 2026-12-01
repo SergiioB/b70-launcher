@@ -169,7 +169,7 @@ def build_strata(b):
               f"cd {ROOT_IN} && exec " + " ".join(shlex.quote(a) for a in serve))
     image = recipe["image"]
     cname = common.cname_for(model["id"], "strata", b.port)
-    tokens = ["docker", "run", "--rm", "--name", cname] + common.labels_for(cfg, b.port)
+    tokens = common.run_head(cname) + common.labels_for(cfg, b.port)
     tokens += common.dri_args(b)
     if ep:
         # Level Zero IPC between the two cards under Docker's default seccomp (Strata PR #2468)

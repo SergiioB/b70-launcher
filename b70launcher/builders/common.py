@@ -62,6 +62,24 @@ def cname_for(model_id, kind, port):
     return base.strip("-")
 
 
+# Docker's default, for `docker run` as for everything else, is to download an
+# image the store does not have. A launch never lets it: the image is checked,
+# copied and proved first, and the launch's own question (`--pull`, the app's
+# button) is the only way one arrives. Without this, an image that is missing at
+# run time — a copy without a digest, a tag removed between the presence check
+# and the run, any race — is pulled silently, and a `b70-local/…` name would even
+# resolve on Docker Hub, where anyone may register that namespace. With it the
+# run fails instead, and nothing is downloaded behind the user's back.
+PULL_NEVER = "--pull=never"       # needs Docker >= 20.10 on the host
+
+
+def run_head(cname):
+    """The head of every `docker run` this launcher builds: never pull, always
+    remove the container when it exits. Single authority, so a new builder
+    cannot emit a run that downloads."""
+    return ["docker", "run", PULL_NEVER, "--rm", "--name", cname]
+
+
 def native_path_warning(path, image, label="llama_bin"):
     """The sentence for a configured native binary that will not be used.
 
