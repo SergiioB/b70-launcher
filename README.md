@@ -56,6 +56,13 @@ b70 usage                    # tokens per agent, today and all time
 b70 stop                     # stop the model
 ```
 
+## What is new in 0.6.36
+
+- **Every launch failure says what happened and what to do (#34).** Docker not installed, not running or refusing your user; a port already taken (with the program using it and a free port to use instead); a busy, missing or inaccessible GPU; an engine that stops while loading (the last useful log lines, and the cause only when the log or exit status states it: out of memory, killed, a rejected option, a missing file); a load that takes longer than usual. The CLI and the app show the same title, sentence and next steps.
+- **Engine images are never downloaded without a yes.** A missing image stops the launch before anything starts and names it. `b70 launch … --pull`, a yes to the CLI's question, or the app's confirm downloads the pinned version with visible progress; Stop cancels it.
+- **A cleaner model picker in the terminal (#32).** `b70 launch` with no model lists models by family with a status and one line on who should pick each, asks for the engine only when there is a choice, then launches after one summary line (`Enter` = launch, `o` = options, `q` = quit). `b70 list` is grouped by family; engines on disk read `✓`, held ones `(held)`. `--json` output only gained a `status` field.
+- **The test suite gives the same result on any computer (#33).** It runs on a fake two-B70 machine instead of reading this computer's GPUs, `/proc` and user folders. `b70 doctor` and `b70 serve` name the token file of the daemon actually in use.
+
 ## What is new in 0.6.35
 
 - **Downloads show their source before anything is saved (#28).** `b70 download` and the app list the Hugging Face link pinned to one commit, the publisher, license, access, file count, destination and free disk before and after, then ask "Download from this link?". `--yes` skips only the question. The transfer fetches exactly the commit you confirmed; if a newer upload lands in between, the launcher asks again.
@@ -429,8 +436,8 @@ curl -fsSL https://xecores.com/downloads/get.sh | sh
 
 Or inspect-first, manually:
 
-1. Verify the archive with the separately supplied SHA256 checksum: `sha256sum -c b70-launcher-0.6.35-linux-source.tar.gz.sha256`.
-2. Extract it: `tar -xzf b70-launcher-0.6.35-linux-source.tar.gz`.
+1. Verify the archive with the separately supplied SHA256 checksum: `sha256sum -c b70-launcher-0.6.36-linux-source.tar.gz.sha256`.
+2. Extract it: `tar -xzf b70-launcher-0.6.36-linux-source.tar.gz`.
 3. Inspect `launcher.py`, `cli.py`, `b70launcher/`, `webwindow.py`, `recipes.json`, `settings.json`, and `packaging/install.sh`; run `sh b70-launcher-0.6.29-linux-source/packaging/install.sh` if satisfied. Installer copies the inspectable source to `~/.local/share/b70-launcher`, adds `~/.local/bin/b70-launcher` and `~/.local/bin/b70`, and a desktop entry in `~/.local/share/applications` (XDG_DATA_HOME is honored for the app and entry). No root access or global system changes. Start from your application menu or run `~/.local/bin/b70-launcher`; headless use starts with `b70 list`.
 
 Python 3.9+ is required for the UI; `python3-gi` with a WebKitGTK typelib (`gir1.2-webkit2-4.1`, `gir1.2-webkit2-4.0`, or GTK4 `webkit-6.0`) enables the native app window; without it the UI opens in your default browser. To actually launch a GPU engine, install a compatible Linux Intel GPU driver, accessible DRM render nodes, Docker daemon/CLI with Intel GPU support and permission to use it, adequate disk/VRAM, and a valid model artifact. Docker access is effectively root-equivalent; do not grant it to untrusted users. Docker is required by the launch preflight even for the native `llama_bin` path — no Docker CLI and accessible local socket, no launch. The UI shows render-node identification, per-card VRAM/power and basic blockers before launch. A preflight success does **not** certify an engine, quantization, context size, power budget, or card topology. No engine starts at installation or first opening. A missing engine image is never downloaded unasked: the launch stops and names the image; `b70 launch … --pull`, a yes to the CLI's question, or the app's confirm downloads the pinned digest (never another), shown as a `pulling image` state with Docker's progress and the free space on Docker's disk, and Stop / `b70 stop` cancels it; a failed download ends in one message with the fix. A locally built image (Strata) is not pulled: the launch stops with the `docker build` command instead. Every other way a launch can fail — Docker missing, not running or refusing the user, a port taken, a busy or missing card, an engine that stops while loading, a load that outlives the wait — ends the same way: a title, one plain sentence, and the next steps, identical in the CLI and the app. Containers see only the selected card(s). Some recipe images use mutable tags.
