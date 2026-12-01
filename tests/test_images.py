@@ -1447,6 +1447,21 @@ class TestTheCopyWritesUnpackedBytes(ImageCase):
         self.assertIsNone(images.api_unpacked(self.image, sock=drip.path, timeout=0.2))
         elapsed = time.monotonic() - started
         self.assertLess(elapsed, 1.0, f"the read overran its budget by {elapsed:.1f} s")
+        # round 3: the abandoned read must end too, not keep a thread and an fd
+        left = _wait(lambda: not [t for t in threading.enumerate() if t.name.startswith("image-api-")], 2)
+        self.assertTrue(left, "the abandoned API read is still running")
+
+    def test_a_context_switch_is_another_daemon(self):
+        """Round 3: the main daemon's record was cached by socket name alone, so
+        after `DOCKER_HOST` (or `docker context use`) changed, the size came from
+        the old daemon for up to five minutes."""
+        first = self._api(unpacked=self.UNPACKED, content=self.CONTENT)
+        second = self._api(unpacked=self.UNPACKED, content=self.CONTENT, name="second.sock")
+        self._env(DOCKER_HOST=first.host)
+        self._fake_docker(**dict(self.COPY, FAKE_SIZE=str(self.CONTENT), FAKE_DRIVER_STATUS=self.CONTAINERD))
+        self.assertEqual(images.daemon_info("")["socket"], first.path)
+        self._env(DOCKER_HOST=second.host)
+        self.assertEqual(images.daemon_info("")["socket"], second.path)
 
     def test_the_copy_progress_counts_the_stream_not_the_unpacked_size(self):
         """Two different quantities, one copy: the stream is what `save` exports
@@ -1759,7 +1774,9 @@ class TestTheMissingImageAsk(unittest.TestCase):
         guard = body.split("confirm(", 1)[0]
         self.assertIn("disk_ok===false", guard,
                       "the app asked to copy an image the launcher will refuse")
-        self.assertIn("error('action-error',entry.error)", guard)
+        # round 3: the failure with its steps (free space, move the store, the
+        # explicit override), not the bare message
+        self.assertIn("if(entry.disk_ok===false){showFailure('action-error',entry);return;}", guard)
         text = WEB.read_text(encoding="utf-8")
         # the pre-launch question has the same rule
         self.assertIn("if(d.disk_ok===false)throw err;", text)

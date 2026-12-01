@@ -546,7 +546,17 @@ def daemon_info(sock="", timeout=8):
     A daemon's store type and endpoint do not change under it, so they are
     remembered per socket (for a shorter while when it would not say, so a
     daemon that comes up later is asked again)."""
+    # the main daemon is whatever the CLI resolves now: a changed DOCKER_HOST,
+    # DOCKER_CONTEXT or `docker context use` (config.json) is another daemon
     key = str(sock or "")
+    if not sock:
+        config = os.path.join(os.environ.get("DOCKER_CONFIG") or os.path.expanduser("~/.docker"),
+                              "config.json")
+        try:
+            mtime = os.stat(config).st_mtime_ns
+        except OSError:
+            mtime = 0
+        key = ("", os.environ.get("DOCKER_HOST", ""), os.environ.get("DOCKER_CONTEXT", ""), mtime)
     with _LOCK:
         hit = _STORE_CACHE.get(key)
         if hit and time.time() - hit[0] < hit[2]:
@@ -582,7 +592,8 @@ def engine_socket(sock="", environ=None):
     so a size is always read from the daemon the rest of the numbers came from.
     ``environ`` (tests) answers from the given environment instead of the
     process's, without the cache."""
-    if environ is not None:
+    if environ is not None or sock:
+        # a named socket is the daemon: nothing to ask the CLI
         return cli_endpoint(sock, environ)
     return daemon_info(sock)["socket"]
 
@@ -600,14 +611,17 @@ class _UnixHTTPConnection(http.client.HTTPConnection):
         self.sock.connect(self._path)
 
 
-def _api_document(image, sock, timeout, box):
-    """Read that daemon's image document into ``box["doc"]`` (a thread body)."""
-    path = engine_socket(sock)
-    if not path:
-        return
+def _api_document(image, path, timeout, box):
+    """Read the image document from the Engine API on ``path`` into
+    ``box["doc"]`` (a thread body: only the HTTP exchange, which the caller can
+    cut by shutting ``box["sock"]``)."""
     url = f"/images/{urllib.parse.quote(str(image), safe=':@/')}/json?manifests=1"
     connection = _UnixHTTPConnection(path, timeout=timeout)
     try:
+        connection.connect()
+        # the raw socket, kept here: http.client drops `connection.sock` once a
+        # response takes it over, and the caller must be able to shut it
+        box["sock"] = connection.sock
         connection.request("GET", url, headers={"User-Agent": USER_AGENT})
         response = connection.getresponse()
         if response.status == 200:
@@ -639,13 +653,25 @@ def api_unpacked(image, sock="", timeout=HTTP_TIMEOUT_S):
     Nothing here raises: no socket, a closed one, a non-unix daemon, a 404 for
     an image the store no longer holds — all answer None, and the caller says
     "estimate"."""
+    path = engine_socket(sock)   # cached with the store type; bounded on its own
+    if not path:
+        return None
     box = {}
-    thread = threading.Thread(target=_api_document, args=(image, sock, timeout, box),
+    thread = threading.Thread(target=_api_document, args=(image, path, timeout, box),
                               daemon=True, name=f"image-api-{str(image)[:24]}")
     thread.start()
     thread.join(timeout)
     if thread.is_alive():
-        return None          # over budget: an estimate is worth more than a stall
+        # over budget: an estimate is worth more than a stall. Shut the socket
+        # so the abandoned read ends now instead of holding a thread and an fd
+        # for as long as the other end keeps dripping
+        sock_ = box.get("sock")
+        if sock_ is not None:
+            try:
+                sock_.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        return None
     doc = box.get("doc")
     return _manifest_unpacked(doc.get("Manifests") if isinstance(doc, dict) else None) or None
 
