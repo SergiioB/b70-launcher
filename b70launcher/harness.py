@@ -143,15 +143,40 @@ def supports_tools(entry):
     return engine == "llamacpp" and "--no-jinja" not in cmd
 
 
-def _model_block(model_name, ctx, tools):
-    return {"id": model_name, "name": f"{model_name} (Local B70)", "contextWindow": int(ctx),
-            "maxTokens": min(16384, max(1, int(ctx) // 4)), "reasoning": True, "supportsTools": bool(tools)}
+def supports_vision(entry, port=None):
+    """Whether the running server loaded a vision encoder.
+
+    Prefers live ``GET /v1/capabilities`` (``vision: true/false``) when known,
+    falling back to the launcher's own launch metadata or command flags."""
+    entry = entry if isinstance(entry, dict) else {}
+    caps = entry.get("capabilities")
+    if entry.get("engine") == CAPABILITY_ENGINE:
+        if not (isinstance(caps, dict) and caps.get("known")) and port:
+            from .xeserve_api import capabilities
+            caps = capabilities(port)
+        if isinstance(caps, dict) and caps.get("known") and isinstance(caps.get("vision"), bool):
+            return caps["vision"]
+    vis = entry.get("vision")
+    if isinstance(vis, dict) and isinstance(vis.get("on"), bool):
+        return vis["on"]
+    cmd = str(entry.get("cmd") or "")
+    if "--no-vision" in cmd:
+        return False
+    return "--vision" in cmd
+
+
+def _model_block(model_name, ctx, tools, vision=False):
+    ctx_i = max(1, int(ctx))
+    return {"id": model_name, "name": f"{model_name} (Local B70)", "contextWindow": ctx_i,
+            "input": ["text", "image"] if vision else ["text"],
+            "maxTokens": min(65536, max(1, ctx_i // 2)), "reasoning": True, "supportsTools": bool(tools)}
 
 
 def _omp_block(pad, endpoint, model):
+    inputs = ", ".join(model.get("input") or ["text"])
     return (f'{pad}b70:\n{pad}  baseUrl: {endpoint}\n{pad}  api: openai-completions\n'
             f'{pad}  apiKey: local-b70\n{pad}  models:\n{pad}    - id: {json.dumps(model["id"])}\n'
-            f'{pad}      name: {json.dumps(model["name"])}\n{pad}      input: [text]\n'
+            f'{pad}      name: {json.dumps(model["name"])}\n{pad}      input: [{inputs}]\n'
             f'{pad}      contextWindow: {model["contextWindow"]}\n{pad}      maxTokens: {model["maxTokens"]}\n'
             f'{pad}      reasoning: true\n{pad}      supportsTools: {str(model["supportsTools"]).lower()}\n')
 
@@ -187,8 +212,10 @@ def sync_harness_configs(port=8000, model_name="", model_id="", engine="", ctx=3
     created only inside an agent directory that already exists."""
     if not catalog.SETTINGS.get("sync_clients", True):
         return
-    tools = supports_tools(entry or {"engine": engine})
-    model = _model_block(model_name, ctx, tools)
+    ent = entry or {"engine": engine}
+    tools = supports_tools(ent)
+    vision = supports_vision(ent, port=port)
+    model = _model_block(model_name, ctx, tools, vision=vision)
     home = Path.home()
     targets = {"pi": home / ".pi/agent/models.json", "droid": home / ".factory/settings.json",
                "omp": home / ".omp/agent/models.yml"}
@@ -216,7 +243,7 @@ def sync_harness_configs(port=8000, model_name="", model_id="", engine="", ctx=3
                     custom.insert(0, {"id": "custom:Desktop-B70-Loaded-Model-0", "model": model_name,
                                       "displayName": model["name"], "baseUrl": endpoint, "apiKey": "local-b70",
                                       "provider": "generic-chat-completion-api", "maxOutputTokens": model["maxTokens"],
-                                      "noImageSupport": True})
+                                      "noImageSupport": not vision})
                 paths.atomic_write(target, json.dumps(data, indent=2) + '\n')
         except (OSError, ValueError, TypeError, AttributeError) as exc:
             print(f"Client config unchanged ({target}): {exc}")

@@ -39,7 +39,7 @@ MAX_DRAFT_K = 7          # --dflash-k / --draft-k 1..7
 
 # Flags that only a later xe-serve build knows; see the module docstring.
 OPTIONAL_FLAGS = ("--loop", "--loop-depth", "--prefix-cache-mb", "--bf16-head", "--api-key",
-                  "--vision", "--reasoning-effort")
+                  "--vision", "--no-vision", "--no-mtp", "--vram-cap", "--reasoning-effort")
 
 # Thinking effort as the request field ``reasoning_effort`` understands it. The
 # engine's own levels are off / low / high / xhigh (``medium`` is its ``high``);
@@ -53,7 +53,9 @@ EFFORT_DEFAULT = "high"
 # engine does not look for it, so the launcher passes it when it finds it.
 NGRAM_TABLES = ("ngram_int8_row128.bin", "ngram_lm4_row128.bin", "ple_ngram_lm4.bin",
                 "ngram_bf16.bin", "ngram_int4_had128.bin")
+SHARED_NGRAM_TABLES = ("ngram_int8_row128.bin", "ngram_lm4_row128.bin", "ple_ngram_lm4.bin")
 LM4_TABLES = ("ngram_lm4_row128.bin", "ple_ngram_lm4.bin")
+BUNDLED_VISION = "qwen4_vision.safetensors"
 LOOP_MARKER = "ckpt_best.json"
 
 _FLAG_CACHE = {}  # (binary, mtime_ns, size) -> flags its usage text lists, or None
@@ -197,10 +199,15 @@ def find_ngram_table(model_dir, recipe):
     for name in NGRAM_TABLES:
         if (folder / name).is_file():
             return str(folder / name)
-    for name in LM4_TABLES:
-        found = _find_folder({"search": name.rsplit(".", 1)[0]}, name)
-        if found:
-            return str(Path(found) / name)
+    for name in SHARED_NGRAM_TABLES:
+        for search_hint in ("ple", name.rsplit(".", 1)[0]):
+            found = _find_folder({"search": search_hint}, name)
+            if found:
+                return str(Path(found) / name)
+        # Also match any folder under scan roots holding the shared table directly
+        for root in scan.scan_roots():
+            if (root / name).is_file():
+                return str(root / name)
     return None
 
 
@@ -390,11 +397,16 @@ def build_xeserve(b):
         vision = False
     vision_dir = None
     if vision:
-        raw = vision if isinstance(vision, str) else str(catalog.SETTINGS.get("xeserve_vision") or "").strip()
+        if isinstance(vision, str):
+            raw = vision
+        else:
+            bundled = Path(model_dir) / BUNDLED_VISION
+            raw = str(bundled) if bundled.is_file() else str(catalog.SETTINGS.get("xeserve_vision") or "").strip()
         p = Path(raw).expanduser()
         if not raw:
             raise common.BuildError(
-                "Vision needs the vision-encoder checkpoint: pass `--vision <path>`, or set "
+                "Vision needs the vision-encoder checkpoint: pass `--vision <path>`, place "
+                f"{BUNDLED_VISION} inside the model folder, or set "
                 '"xeserve_vision" in settings-override.json to its folder or file.')
         if not p.is_absolute():
             raise common.BuildError(f"the vision-encoder path must be absolute, not {raw!r}.")
@@ -482,6 +494,11 @@ def build_xeserve(b):
                      f" pass(es)" + (f", about {vram} MiB of VRAM." if isinstance(vram, (int, float)) else "."))
     if vision_dir:
         add("--vision", vision_dir)
+    elif "--vision" not in b.extra and "--no-vision" not in b.extra:
+        # Always be explicit when vision is off so a bundled qwen4_vision.safetensors
+        # never auto-loads against a text-only context fit budget.
+        if binary is None or (listed and "--no-vision" in listed):
+            tokens.append("--no-vision")
 
     effort_via_gateway = False
     if level == "off":

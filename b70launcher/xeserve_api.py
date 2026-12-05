@@ -63,7 +63,7 @@ def parse_capabilities(obj):
     for key in ("max_seq", "max_concurrent"):
         value = obj.get(key)
         out[key] = value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
-    for key in ("prefix_cache", "tools", "reasoning"):
+    for key in ("prefix_cache", "tools", "reasoning", "vision"):
         value = obj.get(key)
         out[key] = value if isinstance(value, bool) else None
     tier = obj.get("tier")

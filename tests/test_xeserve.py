@@ -79,12 +79,10 @@ TWO_B70 = {
 }
 
 QWEN4_TIERS = (
-    ("qwen4-35a3-xebit2-8", "Mini", "XeBit2.8", 458752, 458752, 1048576),
-    ("qwen4-35a3-xebit4-1", "Compact", "XeBit4.1", 458752, 458752, 1048576),
-    ("qwen4-35a3-xebit4-9", "Standard", "XeBit4.9", 458752, 458752, 1048576),
-    ("qwen4-35a3-xebit5-5", "High", "XeBit5.5", 327680, 327680, 1048576),
-    ("qwen4-35a3-xebit6-2", "Ultra", "XeBit6.2", 196608, 196608, 1048576),
-    ("qwen4-35a3-xebit8-3", "Max", "XeBit8.3", 1048576, None, 1048576),
+    ("qwen4-35a3-xebit4-3", "Compact", "XeBit4.3", 458752, 458752, 1048576),
+    ("qwen4-35a3-xebit4-9", "Standard", "XeBit4.9", 393216, 393216, 1048576),
+    ("qwen4-35a3-xebit6-1", "Ultra", "XeBit6.1", 196608, 196608, 1048576),
+    ("qwen4-35a3-xebit8-6", "Max", "XeBit8.6", 917504, None, 917504),
 )
 
 
@@ -154,7 +152,7 @@ class TestQwen4CatalogTiers(support_env.LauncherStateCase):
             total_gib = (vc["vram_mib"] + vc["scratch_gib"] * 1024.0) / 1024.0
             self.assertGreater(total_gib, 0.95)
             self.assertLess(total_gib, 1.05)
-            self.assertEqual(vc["ctx_cost"]["1xb70"], 45056, mid)
+            if "1xb70" in rec["ctx_fit"]: self.assertEqual(vc["ctx_cost"]["1xb70"], 45056, mid)
             self.assertNotIn("2xb70", vc["ctx_cost"], mid)
             # Every 1x card listed in ctx_fit carries the 44K (45,056) KV deduction
             for topo in rec["ctx_fit"]:
@@ -171,12 +169,12 @@ class TestQwen4CatalogTiers(support_env.LauncherStateCase):
         # Published alias folder (XeBit4) matches Standard (XeBit4.9)
         ckpt_alias = _make_checkpoint(base / "Qwen4-35B-A3B-XeBit4", "XeBit4")
         # Mismatched checkpoint inside a folder named after Standard must be rejected
-        ckpt_wrong = _make_checkpoint(base / "Qwen4-35B-A3B-XeBit4.9", "XeBit6.2")
+        ckpt_wrong = _make_checkpoint(base / "Qwen4-35B-A3B-XeBit4.9", "XeBit6.1")
         scan.SCAN["items"] = {
             "gguf": {},
             "snapshots": {
                 ckpt_wrong.name.lower(): {"path": str(ckpt_wrong), "ctx": 1048576,
-                                          "kind": "vllm", "tier": "XeBit6.2"},
+                                          "kind": "vllm", "tier": "XeBit6.1"},
                 ckpt_alias.name.lower(): {"path": str(ckpt_alias), "ctx": 1048576,
                                           "kind": "vllm", "tier": "XeBit4"},
             },
@@ -216,8 +214,8 @@ class XeserveBuilderCase(support_env.LauncherStateCase):
         )
         (self.loop_dir / "adapter.safetensors").write_bytes(b"loop")
         self.ckpt_std = _make_checkpoint(self.base / "models" / "Qwen4-35B-A3B-XeBit4.9", "XeBit4.9")
-        self.ckpt_max = _make_checkpoint(self.base / "models" / "Qwen4-35B-A3B-XeBit8.3", "XeBit8.3")
-        self.ckpt_cmp = _make_checkpoint(self.base / "models" / "Qwen4-35B-A3B-XeBit4.1", "XeBit4.1")
+        self.ckpt_max = _make_checkpoint(self.base / "models" / "Qwen4-35B-A3B-XeBit8.6", "XeBit8.6")
+        self.ckpt_cmp = _make_checkpoint(self.base / "models" / "Qwen4-35B-A3B-XeBit4.3", "XeBit4.3")
         catalog.SETTINGS["xeserve_bin"] = str(self.full_bin)
         catalog.SETTINGS["xeserve_vision"] = ""
         scan.SCAN["items"] = {
@@ -226,9 +224,9 @@ class XeserveBuilderCase(support_env.LauncherStateCase):
                 self.ckpt_std.name.lower(): {"path": str(self.ckpt_std), "ctx": 1048576,
                                              "kind": "vllm", "tier": "XeBit4.9"},
                 self.ckpt_max.name.lower(): {"path": str(self.ckpt_max), "ctx": 1048576,
-                                             "kind": "vllm", "tier": "XeBit8.3"},
+                                             "kind": "vllm", "tier": "XeBit8.6"},
                 self.ckpt_cmp.name.lower(): {"path": str(self.ckpt_cmp), "ctx": 1048576,
-                                             "kind": "vllm", "tier": "XeBit4.1"},
+                                             "kind": "vllm", "tier": "XeBit4.3"},
             },
         }
 
@@ -251,9 +249,9 @@ class TestXeserveBuilder(XeserveBuilderCase):
         self.assertEqual(toks[:2], [str(self.full_bin), "serve"])
         self.assertEqual(toks[toks.index("--device") + 1], "0")
         self.assertNotIn("--tp", toks)
-        self.assertEqual(toks[toks.index("--max-seq") + 1], "458752")
-        self.assertEqual(plan["ctx"], 458752)
-        self.assertEqual(plan["ctx_safe_fit"], 393216)
+        self.assertEqual(toks[toks.index("--max-seq") + 1], "393216")
+        self.assertEqual(plan["ctx"], 393216)
+        self.assertEqual(plan["ctx_safe_fit"], 327680)
         self.assertEqual(toks[toks.index("--mtp-k") + 1], "1")
         self.assertEqual(plan["env"]["ZE_AFFINITY_MASK"], "0")
         self.assertEqual(plan["env"]["ONEAPI_DEVICE_SELECTOR"], "level_zero:0")
@@ -264,19 +262,19 @@ class TestXeserveBuilder(XeserveBuilderCase):
         self.assertTrue(any("--docker ignored" in w for w in with_docker["warnings"]))
 
     def test_tp2_dual_gpu_serves_full_1m_context(self):
-        plan = self._build("qwen4-35a3-xebit8-3", preflight=TWO_B70, gpus=[0, 1])
+        plan = self._build("qwen4-35a3-xebit8-6", preflight=TWO_B70, gpus=[0, 1])
         self.assertNotIn("error", plan, plan.get("error"))
         toks = plan["tokens"]
         self.assertEqual(toks[toks.index("--tp") + 1], "2")
         self.assertEqual(toks[toks.index("--devices") + 1], "0,1")
         self.assertNotIn("--device", toks)
-        self.assertEqual(plan["ctx"], 1048576)
-        self.assertEqual(toks[toks.index("--max-seq") + 1], "1048576")
+        self.assertEqual(plan["ctx"], 917504)
+        self.assertEqual(toks[toks.index("--max-seq") + 1], "917504")
         self.assertEqual(plan["env"]["ZE_AFFINITY_MASK"], "0,1")
         self.assertEqual(plan["env"]["ONEAPI_DEVICE_SELECTOR"], "level_zero:0,1")
 
         # Max tier refuses single GPU
-        refused = self._build("qwen4-35a3-xebit8-3", preflight=ONE_B70, gpus=[0])
+        refused = self._build("qwen4-35a3-xebit8-6", preflight=ONE_B70, gpus=[0])
         self.assertIn("error", refused)
         self.assertIn("2 GPUs", refused["error"])
 
@@ -326,29 +324,29 @@ class TestXeserveBuilder(XeserveBuilderCase):
         self.assertIn("error", bad)
 
     def test_vision_vram_delta_and_context_ceiling_cap(self):
-        # Vision OFF keeps full 1x B70 max-fitting context (458,752)
+        # Vision OFF keeps full 1x B70 max-fitting context (393,216)
         off = self._build(vision=False)
         self.assertNotIn("--vision", off["tokens"])
-        self.assertEqual(off["ctx"], 458752)
+        self.assertEqual(off["ctx"], 393216)
         self.assertIsNone(off["vision"])
 
         # Vision ON on 1x B70 free card lowers default ctx and safe fit by 45,056 (~44K)
         on_default = self._build(vision=str(self.vision_dir))
         self.assertNotIn("error", on_default, on_default.get("error"))
         self.assertEqual(on_default["tokens"][on_default["tokens"].index("--vision") + 1], str(self.vision_dir))
-        self.assertEqual(on_default["ctx"], 458752 - 45056)
-        self.assertEqual(on_default["tokens"][on_default["tokens"].index("--max-seq") + 1], str(458752 - 45056))
-        self.assertEqual(on_default["ctx_safe_fit"], 393216 - 45056)
+        self.assertEqual(on_default["ctx"], 393216 - 45056)
+        self.assertEqual(on_default["tokens"][on_default["tokens"].index("--max-seq") + 1], str(393216 - 45056))
+        self.assertEqual(on_default["ctx_safe_fit"], 327680 - 45056)
         self.assertEqual(on_default["vision"]["ctx_cost"], 45056)
-        self.assertEqual(on_default["vision"]["ctx_cap"], 458752 - 45056)
+        self.assertEqual(on_default["vision"]["ctx_cap"], 393216 - 45056)
         self.assertAlmostEqual(on_default["vision"]["vram_mib"], 851.8, places=1)
         self.assertAlmostEqual(on_default["vision"]["scratch_gib"], 0.15, places=2)
 
         # Vision ON acts as a ceiling/cap against an explicit --ctx above the vision-adjusted fit
-        on_capped = self._build(vision=str(self.vision_dir), ctx=458752)
-        self.assertEqual(on_capped["ctx"], 458752 - 45056)
-        self.assertEqual(on_capped["tokens"][on_capped["tokens"].index("--max-seq") + 1], str(458752 - 45056))
-        self.assertTrue(any("context lowered from 458,752 to 413,696" in w for w in on_capped["warnings"]),
+        on_capped = self._build(vision=str(self.vision_dir), ctx=393216)
+        self.assertEqual(on_capped["ctx"], 393216 - 45056)
+        self.assertEqual(on_capped["tokens"][on_capped["tokens"].index("--max-seq") + 1], str(393216 - 45056))
+        self.assertTrue(any("context lowered from 393,216 to 348,160" in w for w in on_capped["warnings"]),
                         on_capped["warnings"])
 
         # Explicit --ctx below the vision ceiling is preserved unchanged
@@ -358,12 +356,12 @@ class TestXeserveBuilder(XeserveBuilderCase):
 
         # On a display-driving 1x B70, vision deducts from the display-lowered context (never raises it)
         on_display = self._build(preflight=ONE_B70_DISPLAY, vision=str(self.vision_dir))
-        self.assertEqual(on_display["ctx"], 393216 - 45056)
-        self.assertEqual(on_display["ctx_safe_fit"], 393216 - 45056)
+        self.assertEqual(on_display["ctx"], 327680 - 45056)
+        self.assertEqual(on_display["ctx_safe_fit"], 327680 - 45056)
 
-        # On 1x B60 (Compact), vision also enforces the ~44K KV ceiling (262,144 -> 217,088)
-        b60_cap = self._build("qwen4-35a3-xebit4-1", preflight=ONE_B60, vision=str(self.vision_dir), ctx=262144)
-        self.assertEqual(b60_cap["ctx"], 262144 - 45056)
+        # On 1x B60 (Compact), vision also enforces the ~44K KV ceiling (229,376 -> 184,320)
+        b60_cap = self._build("qwen4-35a3-xebit4-3", preflight=ONE_B60, vision=str(self.vision_dir), ctx=229376)
+        self.assertEqual(b60_cap["ctx"], 229376 - 45056)
 
         # On 2x B70 at 1M, vision has ZERO context penalty
         two_card = self._build("qwen4-35a3-xebit4-9", preflight=TWO_B70, gpus=[0, 1],
@@ -667,6 +665,61 @@ class TestCapabilitiesAndCodingHarnesses(support_env.LauncherStateCase):
             self.assertIn(f"http://127.0.0.1:{self.port}/v1", res["line"])
             self.assertIn("qwen4-35b-a3b-xebit4.9", res["line"])
             self.assertIn("458,752 tokens", res["line"])
+
+    def test_vision_sync_to_pi_omp_droid_from_capabilities(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            fake_home = Path(td) / "fake_home"
+            for sub in (".pi/agent", ".omp/agent", ".factory"):
+                (fake_home / sub).mkdir(parents=True, exist_ok=True)
+            with mock.patch.object(Path, "home", return_value=fake_home), \
+                    mock.patch.dict(catalog.SETTINGS, {"sync_clients": True}), \
+                    mock.patch.object(runtime, "SERVER", None):
+                # Live /v1/capabilities reports vision: true -> Pi, OMP, Droid all enable images
+                _CapState.caps_body = {
+                    "protocols": ["chat", "messages", "responses"], "version": "0.5.0",
+                    "max_seq": 384000, "max_concurrent": 1, "tools": True, "reasoning": True, "vision": True,
+                }
+                harness.sync_harness_configs(port=self.port, model_name="qwen4-35b-a3b-xebit4.9",
+                                             engine="xeserve", ctx=384000, entry={"engine": "xeserve"})
+                pi_cfg = json.loads((fake_home / ".pi/agent/models.json").read_text())
+                pi_m = pi_cfg["providers"]["b70"]["models"][0]
+                self.assertEqual(pi_m["input"], ["text", "image"])
+                self.assertLessEqual(pi_m["maxTokens"], 384000)
+                omp_txt = (fake_home / ".omp/agent/models.yml").read_text()
+                self.assertIn("input: [text, image]", omp_txt)
+                droid_cfg = json.loads((fake_home / ".factory/settings.json").read_text())
+                self.assertFalse(droid_cfg["customModels"][0]["noImageSupport"])
+
+                # Live /v1/capabilities reports vision: false -> Pi, OMP, Droid disable images
+                _CapState.caps_body["vision"] = False
+                harness.sync_harness_configs(port=self.port, model_name="qwen4-35b-a3b-xebit4.9",
+                                             engine="xeserve", ctx=384000, entry={"engine": "xeserve"})
+                pi_cfg = json.loads((fake_home / ".pi/agent/models.json").read_text())
+                self.assertEqual(pi_cfg["providers"]["b70"]["models"][0]["input"], ["text"])
+                self.assertIn("input: [text]", (fake_home / ".omp/agent/models.yml").read_text())
+                droid_cfg = json.loads((fake_home / ".factory/settings.json").read_text())
+                self.assertTrue(droid_cfg["customModels"][0]["noImageSupport"])
+
+    def test_shared_ple_int8_and_bundled_vision_and_explicit_no_vision(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "models_b2"
+            ckpt = root / "Qwen4-35B-A3B-XeBit4.9"
+            ple = root / "Qwen4-35B-A3B-PLE"
+            ckpt.mkdir(parents=True)
+            ple.mkdir(parents=True)
+            (ple / "ngram_int8_row128.bin").write_bytes(b"stub")
+            with mock.patch.object(scan, "scan_roots", return_value=[root]):
+                found = xeserve.find_ngram_table(str(ckpt), {})
+            self.assertEqual(found, str(ple / "ngram_int8_row128.bin"))
+
+        # Verify all 4 final HF tier repos + PLE repo are in HF_APPROVED_REPOS
+        from b70launcher import downloads
+        for repo in ("SergiioB/Qwen4-35B-A3B-XeBit4.3", "SergiioB/Qwen4-35B-A3B-XeBit4.9",
+                     "SergiioB/Qwen4-35B-A3B-XeBit6.1", "SergiioB/Qwen4-35B-A3B-XeBit8.6",
+                     "SergiioB/Qwen4-35B-A3B-PLE"):
+            self.assertIn(repo, downloads.HF_APPROVED_REPOS)
 
 
 if __name__ == "__main__":

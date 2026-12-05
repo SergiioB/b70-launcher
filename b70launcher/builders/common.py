@@ -42,7 +42,7 @@ def max_ctx(recipe):
 # this launcher identifies by PCI ID; the others are named by visible memory,
 # which is what a context fit depends on (such cards resolve a preview's
 # default, and are still refused for a real launch: see gpu_not_b70).
-CARD_CLASSES = (("b70", 30 * 1024), ("b60", 20 * 1024), ("b50", 12 * 1024))
+CARD_CLASSES = (("b70", 30 * 1024), ("b60", 20 * 1024), ("b50", 14 * 1024), ("b580", 10 * 1024))
 
 
 def card_class(device):

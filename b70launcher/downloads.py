@@ -82,6 +82,11 @@ HF_APPROVED_REPOS = {
     "strata-engine/Hy4-Flash-Strata",
     "SergiioB/Qwen4-35B-A3B-XeBit3.6m",
     "SergiioB/Qwen4-35B-A3B-XeBit4",
+    "SergiioB/Qwen4-35B-A3B-XeBit4.3",
+    "SergiioB/Qwen4-35B-A3B-XeBit4.9",
+    "SergiioB/Qwen4-35B-A3B-XeBit6.1",
+    "SergiioB/Qwen4-35B-A3B-XeBit8.6",
+    "SergiioB/Qwen4-35B-A3B-PLE",
     "RadixArk/Qwen4-35B-A3B-Dflash2",
 }
 
