@@ -1698,7 +1698,6 @@
             "note": "the bundled 27-layer BF16 vision encoder (qwen4_vision.safetensors) adds ~1.0 GiB of VRAM (851.8 MiB weights + ~0.15 GiB scratch), costing ~44K tokens of KV on a single card and 0 tokens at 1M on 2x B65/B70."
           },
           "loop": {
-            "vram_mib": 22.8,
             "depths": [
               2,
               3
@@ -1707,7 +1706,17 @@
             "search": "Looped-Qwen4-35B-A3B",
             "repo": "sliderforthewin/Looped-Qwen4-35B-A3B",
             "recommended": false,
-            "note": "+22.8 MiB of VRAM; experimental opt-in (KL/Top-1 deltas vs T=1 are within benchmark noise)"
+            "note": "Experimental third-party Looped-Qwen4 add-on: runs layers 12-27 2-3x/token (~0.2 GiB + 16.5 KiB/tok VRAM and ~half decode speed at T=3). Install via `xe-serve addon install loop`.",
+            "kv_bytes_per_token": {
+              "2": 8448,
+              "3": 16896
+            },
+            "fixed_mib": {
+              "2": 309,
+              "3": 338
+            },
+            "revision": "7b08957d6bf36562a825e3c248285c37f6c361b6",
+            "license": "MIT"
           },
           "draft": {
             "search": "Qwen4-35B-A3B-Dflash2",
@@ -1840,7 +1849,6 @@
             "note": "the bundled 27-layer BF16 vision encoder (qwen4_vision.safetensors) adds ~1.0 GiB of VRAM (851.8 MiB weights + ~0.15 GiB scratch), costing ~44K tokens of KV on a single card and 0 tokens at 1M on 2x B65/B70."
           },
           "loop": {
-            "vram_mib": 22.8,
             "depths": [
               2,
               3
@@ -1849,7 +1857,17 @@
             "search": "Looped-Qwen4-35B-A3B",
             "repo": "sliderforthewin/Looped-Qwen4-35B-A3B",
             "recommended": false,
-            "note": "+22.8 MiB of VRAM; experimental opt-in (KL/Top-1 deltas vs T=1 are within benchmark noise)"
+            "note": "Experimental third-party Looped-Qwen4 add-on: runs layers 12-27 2-3x/token (~0.2 GiB + 16.5 KiB/tok VRAM and ~half decode speed at T=3). Install via `xe-serve addon install loop`.",
+            "kv_bytes_per_token": {
+              "2": 8448,
+              "3": 16896
+            },
+            "fixed_mib": {
+              "2": 309,
+              "3": 338
+            },
+            "revision": "7b08957d6bf36562a825e3c248285c37f6c361b6",
+            "license": "MIT"
           },
           "draft": {
             "search": "Qwen4-35B-A3B-Dflash2",
@@ -1975,7 +1993,6 @@
             "note": "the bundled 27-layer BF16 vision encoder (qwen4_vision.safetensors) adds ~1.0 GiB of VRAM (851.8 MiB weights + ~0.15 GiB scratch), costing ~44K tokens of KV on a single card and 0 tokens at 1M on 2x B65/B70."
           },
           "loop": {
-            "vram_mib": 22.8,
             "depths": [
               2,
               3
@@ -1984,7 +2001,17 @@
             "search": "Looped-Qwen4-35B-A3B",
             "repo": "sliderforthewin/Looped-Qwen4-35B-A3B",
             "recommended": false,
-            "note": "+22.8 MiB of VRAM; experimental opt-in (KL/Top-1 deltas vs T=1 are within benchmark noise)"
+            "note": "Experimental third-party Looped-Qwen4 add-on: runs layers 12-27 2-3x/token (~0.2 GiB + 16.5 KiB/tok VRAM and ~half decode speed at T=3). Install via `xe-serve addon install loop`.",
+            "kv_bytes_per_token": {
+              "2": 8448,
+              "3": 16896
+            },
+            "fixed_mib": {
+              "2": 309,
+              "3": 338
+            },
+            "revision": "7b08957d6bf36562a825e3c248285c37f6c361b6",
+            "license": "MIT"
           },
           "draft": {
             "search": "Qwen4-35B-A3B-Dflash2",
@@ -2104,7 +2131,6 @@
             "note": "the bundled 27-layer BF16 vision encoder (qwen4_vision.safetensors) adds ~1.0 GiB of VRAM (851.8 MiB weights + ~0.15 GiB scratch), costing ~44K tokens of KV on a single card and 0 tokens at 1M on 2x B65/B70."
           },
           "loop": {
-            "vram_mib": 22.8,
             "depths": [
               2,
               3
@@ -2113,7 +2139,17 @@
             "search": "Looped-Qwen4-35B-A3B",
             "repo": "sliderforthewin/Looped-Qwen4-35B-A3B",
             "recommended": false,
-            "note": "+22.8 MiB of VRAM; experimental opt-in (KL/Top-1 deltas vs T=1 are within benchmark noise)"
+            "note": "Experimental third-party Looped-Qwen4 add-on: runs layers 12-27 2-3x/token (~0.2 GiB + 16.5 KiB/tok VRAM and ~half decode speed at T=3). Install via `xe-serve addon install loop`.",
+            "kv_bytes_per_token": {
+              "2": 8448,
+              "3": 16896
+            },
+            "fixed_mib": {
+              "2": 309,
+              "3": 338
+            },
+            "revision": "7b08957d6bf36562a825e3c248285c37f6c361b6",
+            "license": "MIT"
           },
           "draft": {
             "search": "Qwen4-35B-A3B-Dflash2",

@@ -56,7 +56,8 @@ NGRAM_TABLES = ("ngram_int8_row128.bin", "ngram_lm4_row128.bin", "ple_ngram_lm4.
 SHARED_NGRAM_TABLES = ("ngram_int8_row128.bin", "ngram_lm4_row128.bin", "ple_ngram_lm4.bin")
 LM4_TABLES = ("ngram_lm4_row128.bin", "ple_ngram_lm4.bin")
 BUNDLED_VISION = "qwen4_vision.safetensors"
-LOOP_MARKER = "ckpt_best.json"
+LOOP_MARKER = "loop_adapter_mlx.json"
+LOOP_LEGACY_MARKER = "ckpt_best.json"
 
 _FLAG_CACHE = {}  # (binary, mtime_ns, size) -> flags its usage text lists, or None
 
@@ -211,16 +212,78 @@ def find_ngram_table(model_dir, recipe):
     return None
 
 
+def _resolve_loop_leaf(root, depth):
+    """Return the concrete loop bundle folder containing ``loop_adapter_mlx.json``
+    inside ``root`` (either ``root`` itself or ``mlx/default_tD``,
+    ``sushi/default_tD``, or ``loop/`` for depth 3), or None."""
+    p = Path(root)
+    if (p / LOOP_MARKER).is_file() and _has_weight(p):
+        return str(p)
+    d = int(depth) if depth else 3
+    for sub in (f"mlx/default_t{d}", f"sushi/default_t{d}"):
+        cand = p / sub
+        if (cand / LOOP_MARKER).is_file() and _has_weight(cand):
+            return str(cand)
+    if d == 3:
+        cand = p / "loop"
+        if (cand / LOOP_MARKER).is_file() and _has_weight(cand):
+            return str(cand)
+    return None
+
+
+def _find_loop_folder(spec, depth):
+    """Locate the Looped-Qwen4 add-on leaf folder in ``$XE_SERVE_ADDONS`` /
+    ``~/.local/share/xe-serve/addons`` first, then under the launcher's model roots."""
+    raw = str(spec.get("path") or "").strip()
+    if raw:
+        return _resolve_loop_leaf(Path(raw).expanduser(), depth)
+    want = str(spec.get("search") or "Looped-Qwen4-35B-A3B").strip()
+    addon_env = os.environ.get("XE_SERVE_ADDONS", "").strip()
+    xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
+    addons_dir = (Path(addon_env) if addon_env else
+                  (Path(xdg_data) / "xe-serve" / "addons" if xdg_data else
+                   Path.home() / ".local" / "share" / "xe-serve" / "addons"))
+    cand_addon = addons_dir / want
+    if cand_addon.is_dir():
+        leaf = _resolve_loop_leaf(cand_addon, depth)
+        if leaf:
+            return leaf
+    want_l = want.lower()
+    for root in scan.scan_roots():
+        stack = [(root, 0)]
+        while stack:
+            cur, d = stack.pop()
+            if d > 4:
+                continue
+            try:
+                if cur.is_dir() and want_l in cur.name.lower():
+                    leaf = _resolve_loop_leaf(cur, depth)
+                    if leaf:
+                        return leaf
+                stack += [(child, d + 1) for child in cur.iterdir()
+                          if child.is_dir() and not child.name.startswith(".")
+                          and child.name not in scan.SKIP_DIRS]
+            except OSError:
+                continue
+    return None
+
+
 def loop_limits(adapter_dir):
     """``(most passes trained, its own default passes)`` of a loop adapter, from
-    its ``ckpt_best.json``; either is None when it does not say. A depth above
-    the trained count would run the adapter beyond what it was fitted for, so
-    the launch is refused there rather than guessed at."""
-    try:
-        doc = json.loads((Path(adapter_dir) / LOOP_MARKER).read_text())
-        config = doc.get("loop_config") or {}
-    except (OSError, ValueError, AttributeError):
+    its ``loop_adapter_mlx.json`` (or legacy ``ckpt_best.json``); either is None
+    when it does not say."""
+    p = Path(adapter_dir)
+    doc = None
+    for marker in (LOOP_MARKER, LOOP_LEGACY_MARKER):
+        if (p / marker).is_file():
+            try:
+                doc = json.loads((p / marker).read_text())
+                break
+            except (OSError, ValueError):
+                return None, None
+    if not isinstance(doc, dict):
         return None, None
+    config = doc.get("loop_config") if isinstance(doc.get("loop_config"), dict) else doc
 
     def count(key):
         value = config.get(key) if isinstance(config, dict) else None
@@ -359,26 +422,30 @@ def build_xeserve(b):
     # -------------------------------------------------------------- loop
     loop_spec = recipe.get("loop") if isinstance(recipe.get("loop"), dict) else {}
     loop_dir = None
+    depth = None
     if cfg.get("loop") and optional("--loop", "the looped adapter"):
+        want_depth = loop_depth if loop_depth is not None else (_int_or_none(loop_spec.get("depth")) or 3)
         given = cfg["loop"]
         if isinstance(given, str):
             p = Path(given.strip()).expanduser()
             if not p.is_dir():
                 raise common.BuildError(f"--loop {given}: no such folder.")
-            loop_dir = str(p)
+            leaf = _resolve_loop_leaf(p, want_depth)
+            if leaf is None:
+                raise common.BuildError(
+                    f"--loop {p}: no {LOOP_MARKER} there or in mlx/default_t{want_depth}/, "
+                    "so it is not a looped-adapter checkpoint.")
+            loop_dir = leaf
         else:
-            loop_dir = _find_folder(loop_spec, LOOP_MARKER)
+            loop_dir = _find_loop_folder(loop_spec, want_depth)
         if loop_dir is None:
             where = loop_spec.get("search") or "the looped adapter"
             raise common.BuildError(
-                f"the looped adapter ({where}) is not on disk. Download its repository into a model "
-                "folder" + (f" ({loop_spec['repo']})" if loop_spec.get("repo") else "") + ", or pass its "
-                "folder: --loop <folder>.")
-        if not (Path(loop_dir) / LOOP_MARKER).is_file():
-            raise common.BuildError(f"--loop {loop_dir}: that folder has no {LOOP_MARKER}, so it is not "
-                                    "a looped-adapter checkpoint.")
+                f"the looped adapter ({where}) is not on disk. Run `xe-serve addon install loop` "
+                "(or download " + (loop_spec["repo"] if loop_spec.get("repo") else "its repository") +
+                " into a model folder), or pass its folder: --loop <folder>.")
         most, trained = loop_limits(loop_dir)
-        depth = loop_depth if loop_depth is not None else (_int_or_none(loop_spec.get("depth")) or trained or 1)
+        depth = loop_depth if loop_depth is not None else (trained or _int_or_none(loop_spec.get("depth")) or 3)
         allowed = [d for d in loop_spec.get("depths", []) if _int_or_none(d)] if isinstance(loop_spec.get("depths"), list) else None
         if allowed and depth not in allowed:
             raise common.BuildError(f"--loop-depth must be {' or '.join(map(str, allowed))} for this "
@@ -386,6 +453,9 @@ def build_xeserve(b):
         if most is not None and depth > most:
             raise common.BuildError(f"--loop-depth {depth} is above the {most} passes the adapter at "
                                     f"{loop_dir} was trained for.")
+        if concurrent > 1:
+            warns.append("Looped adapter serves one request at a time: parallel requests set to 1.")
+            concurrent = 1
         if not optional("--loop-depth", "the loop depth"):
             depth = None
     elif loop_depth is not None:
@@ -445,6 +515,20 @@ def build_xeserve(b):
         if cost["note"]:
             warns.append(f"Vision on: {cost['note']}")
 
+    if loop_dir:
+        eff_d = depth if depth is not None else 3
+        kv_map = loop_spec.get("kv_bytes_per_token") if isinstance(loop_spec.get("kv_bytes_per_token"), dict) else {}
+        extra_kv = kv_map.get(str(eff_d))
+        if extra_kv and b.fit_from_table:
+            tp_n = max(1, len(b.gpus))
+            base_kv = 25984 if tp_n == 1 else 13184
+            eff_extra = int(extra_kv) if tp_n == 1 else max(1, int(extra_kv) // tp_n + 256)
+            scaled = max(4096, int(b.ctx * base_kv / (base_kv + eff_extra)) - 12288)
+            scaled = (scaled // 16384) * 16384 if scaled >= 65536 else (scaled // 4096) * 4096
+            if scaled < b.ctx:
+                b.ctx = max(4096, scaled)
+                b.ctx_source += f", lowered to {b.ctx:,} for --loop T={eff_d}"
+
     # ------------------------------------------------------------ tokens
     tokens = [binary or ENGINE, "serve"]
 
@@ -486,12 +570,14 @@ def build_xeserve(b):
         add("--mtp-k", k)
 
     if loop_dir:
+        eff_d = depth if depth is not None else 3
         add("--loop", loop_dir)
         if depth is not None:
             add("--loop-depth", depth)
-        vram = loop_spec.get("vram_mib")
-        warns.append(f"Looped adapter: {loop_dir} at {depth if depth is not None else 'the engine default'}"
-                     f" pass(es)" + (f", about {vram} MiB of VRAM." if isinstance(vram, (int, float)) else "."))
+        warns.append(
+            f"Looped adapter (experimental): {loop_dir} at T={eff_d} "
+            f"(~0.2 GiB + {'16.5' if eff_d == 3 else '8.25'} KiB/tok VRAM, "
+            f"{'~half' if eff_d == 3 else '~0.7x'} decode speed).")
     if vision_dir:
         add("--vision", vision_dir)
     elif "--vision" not in b.extra and "--no-vision" not in b.extra:

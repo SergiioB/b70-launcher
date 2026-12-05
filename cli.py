@@ -3021,8 +3021,9 @@ def build_parser():
     lp = s.add_mutually_exclusive_group()
     lp.add_argument("--loop", dest="loop", action="store", nargs="?", const=True, default=None,
                     metavar="DIR",
-                    help="xe-serve: serve with the looped adapter (+22.8 MiB of VRAM; recommended from the "
-                         "Standard tier up). DIR is its checkpoint folder, else the one under the model folders")
+                    help="xe-serve: experimental third-party Looped-Qwen4 add-on (layers 12-27 run 2-3x/token; "
+                         "adds ~0.2 GiB + 16.5 KiB/tok VRAM at T=3 and halves decode speed; install via "
+                         "`xe-serve addon install loop`). DIR is its folder, else auto-discovered")
     lp.add_argument("--no-loop", dest="loop", action="store_false",
                     help="serve without the looped adapter")
     s.add_argument("--loop-depth", type=int, choices=(2, 3), metavar="N",

@@ -159,9 +159,11 @@ class TestQwen4CatalogTiers(support_env.LauncherStateCase):
                 if topo.startswith("1x"):
                     self.assertEqual(vc["ctx_cost"].get(topo), 45056, "%s:%s" % (mid, topo))
             loop = rec["loop"]
-            self.assertAlmostEqual(loop["vram_mib"], 22.8, places=1)
+            self.assertEqual(loop["kv_bytes_per_token"], {"2": 8448, "3": 16896}, mid)
+            self.assertEqual(loop["fixed_mib"], {"2": 309, "3": 338}, mid)
             self.assertEqual(loop["depths"], [2, 3], mid)
             self.assertEqual(loop["depth"], 3, mid)
+            self.assertFalse(loop["recommended"], mid)
 
     def test_tier_detection_respects_config_tier_and_aliases(self):
         base = support_env.TMPROOT / "xeserve-tier-detect"
@@ -208,11 +210,13 @@ class XeserveBuilderCase(support_env.LauncherStateCase):
         self.vision_dir.mkdir(parents=True, exist_ok=True)
         (self.vision_dir / "vision.safetensors").write_bytes(b"vit")
         self.loop_dir = self.base / "Looped-Qwen4-35B-A3B"
-        self.loop_dir.mkdir(parents=True, exist_ok=True)
-        (self.loop_dir / "ckpt_best.json").write_text(
-            json.dumps({"loop_config": {"max_trained_passes": 3, "num_passes": 3}})
-        )
-        (self.loop_dir / "adapter.safetensors").write_bytes(b"loop")
+        for td in (2, 3):
+            leaf = self.loop_dir / "mlx" / f"default_t{td}"
+            leaf.mkdir(parents=True, exist_ok=True)
+            (leaf / "loop_adapter_mlx.json").write_text(
+                json.dumps({"max_trained_passes": 3, "num_passes": td})
+            )
+            (leaf / "loop_adapter_mlx.safetensors").write_bytes(b"loop")
         self.ckpt_std = _make_checkpoint(self.base / "models" / "Qwen4-35B-A3B-XeBit4.9", "XeBit4.9")
         self.ckpt_max = _make_checkpoint(self.base / "models" / "Qwen4-35B-A3B-XeBit8.6", "XeBit8.6")
         self.ckpt_cmp = _make_checkpoint(self.base / "models" / "Qwen4-35B-A3B-XeBit4.3", "XeBit4.3")
@@ -386,9 +390,9 @@ class TestXeserveBuilder(XeserveBuilderCase):
         plan = self._build(loop=str(self.loop_dir))
         self.assertNotIn("error", plan, plan.get("error"))
         toks = plan["tokens"]
-        self.assertEqual(toks[toks.index("--loop") + 1], str(self.loop_dir))
+        self.assertEqual(toks[toks.index("--loop") + 1], str(self.loop_dir / "mlx" / "default_t3"))
         self.assertEqual(toks[toks.index("--loop-depth") + 1], "3")
-        self.assertTrue(any("22.8 MiB" in w for w in plan["warnings"]))
+        self.assertTrue(any("16.5 KiB/tok" in w for w in plan["warnings"]))
 
         # Explicit depth 2
         plan2 = self._build(loop=str(self.loop_dir), loop_depth=2)
