@@ -47,6 +47,13 @@
       "tag": "Strata",
       "tagline": "Expert-parallel MoE server \u00b7 your own build",
       "note": "Runs Strata's server and SYCL engine from your own Strata checkout in your locally built strata-sycl-dev image. The launcher does not build or ship Strata."
+    },
+    {
+      "id": "xeserve",
+      "label": "xe-serve (native)",
+      "tag": "xe-serve",
+      "tagline": "One binary \u00b7 no Python \u00b7 no Docker",
+      "note": "Runs the xe-serve binary on this PC: XeBit checkpoints for Intel Arc Xe2 cards, up to 1M context on two B70s. No container and no Docker."
     }
   ],
   "models": [
@@ -1589,6 +1596,756 @@
             "quant": "IQ3_S: 54.82 GB first shard + shared 28.80 GB lookup"
           },
           "recipe_ver": "2026-11-12"
+        }
+      }
+    },
+    {
+      "id": "qwen4-35a3-xebit2-8",
+      "name": "Qwen4-35B-A3B Mini",
+      "family": "Qwen4-35B-A3B",
+      "arch": "MoE 35B (3B active) \u00b7 40 layers GDN + QSA \u00b7 xe-serve XeBit",
+      "blurb": "The smallest XeBit cut of Qwen4-35B-A3B for xe-serve: about 13.5 GiB, made for a 16 GB card.",
+      "badge": "XE-SERVE \u00b7 MINI \u00b7 MADE FOR 16 GB",
+      "tags": [
+        {
+          "t": "16 GB card",
+          "c": "green"
+        }
+      ],
+      "subtitle": "XeBit2.8 \u00b7 Mini \u00b7 about 13.5 GiB \u00b7 xe-serve",
+      "chips": [
+        "LLM",
+        "MoE",
+        "Reasoning",
+        "~13.5 GiB",
+        "xe-serve",
+        "16 GB card"
+      ],
+      "recommended_engine": "xeserve",
+      "recommendation": "Pick Mini when the card has 16 GB and no larger tier fits. It is the most compressed of the six tiers. Its context figures are VRAM estimates, not cookbook-validated measurements, and no public download is wired up for it yet: add its checkpoint folder to the model folders to serve it.",
+      "links": [
+        {
+          "label": "Hugging Face collection: the tiers, the shared PLE table, the DFlash-2 drafter and the looped adapter",
+          "url": "https://huggingface.co/collections/SergiioB/xe-serve-qwen4-35b-a3b-arc-pro-b50-b60-b70-6b13db5dbb20ee56eb44363f"
+        },
+        {
+          "label": "Shared half-size PLE table (ngram_lm4_row128.bin, 9.54 GiB): put its folder under a model folder and xe-serve uses it instead of the INT8 table",
+          "url": "https://huggingface.co/SergiioB/Qwen4-35B-A3B-PLE-Table"
+        },
+        {
+          "label": "DFlash-2 block drafter: downloaded with the checkpoint; serve with --dflash",
+          "url": "https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2"
+        },
+        {
+          "label": "Looped adapter (optional, third party): download its folder under a model folder, then --loop",
+          "url": "https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B"
+        }
+      ],
+      "recipes": {
+        "xeserve": {
+          "kind": "xeserve",
+          "why": "Smallest tier, made for a 16 GB card; pick it when no larger tier fits",
+          "tier": "XeBit2.8",
+          "tier_aliases": [],
+          "served_model_name": "qwen4-35b-a3b-xebit2.8",
+          "rung": "Mini",
+          "size_gib": 13.5,
+          "ctx": 458752,
+          "ctx_max": 1048576,
+          "ctx_fit": {
+            "1xb50": 65536,
+            "1xb60": 262144,
+            "1xb70": 458752,
+            "2xb50": 327680,
+            "2xb60": 983040,
+            "2xb70": 1048576
+          },
+          "ctx_note": "Context per card set, a VRAM fit and not a cookbook-validated serving context: 1\u00d7 B50 64K (an estimate: no figure was given for this pair), and at least what Compact fits elsewhere \u2014 1\u00d7 B60 256K \u00b7 1\u00d7 B70 448K \u00b7 2\u00d7 B50 320K \u00b7 2\u00d7 B60 960K \u00b7 2\u00d7 B70 1M. The 1M ceiling is the model's own limit. The cookbook measured XeBit4 to 80K on 1\u00d7 B70. On a card that drives the desktop the launcher lowers the default.",
+          "reasoning_effort": "high",
+          "reasoning_effort_supported": true,
+          "reasoning_effort_options": [
+            "off",
+            "low",
+            "high",
+            "xhigh"
+          ],
+          "spec": {
+            "method": "mtp",
+            "k": 1
+          },
+          "max_concurrent": 1,
+          "vision_supported": true,
+          "vision": false,
+          "vision_cost": {
+            "vram_mib": 851.8,
+            "scratch_gib": 0.15,
+            "ctx_cost": {
+              "1xb50": 45056,
+              "1xb60": 45056,
+              "1xb70": 45056
+            },
+            "note": "the 27-layer BF16 vision encoder (qwen4_moe_vision) adds about 1.0 GiB of VRAM \u2014 851.8 MiB of weights plus about 0.15 GiB of scratch \u2014 which is about 44K tokens less context on 1\u00d7 B70 and costs nothing at 1M on 2\u00d7 B70."
+          },
+          "loop": {
+            "vram_mib": 22.8,
+            "depths": [
+              2,
+              3
+            ],
+            "depth": 3,
+            "search": "Looped-Qwen4-35B-A3B",
+            "repo": "sliderforthewin/Looped-Qwen4-35B-A3B",
+            "recommended": false,
+            "note": "+22.8 MiB of VRAM; not recommended below Standard (XeBit4.9)"
+          },
+          "draft": {
+            "search": "Qwen4-35B-A3B-Dflash2",
+            "download": {
+              "kind": "snapshot",
+              "repo": "RadixArk/Qwen4-35B-A3B-Dflash2",
+              "quant": "DFlash-2 block drafter (BF16, 0.74 GiB): serve with --dflash"
+            }
+          },
+          "fixed_flags": [
+            "--prefill-chunk",
+            "2048"
+          ],
+          "power": 230,
+          "recipe_ver": "2026-12-05",
+          "search_name": "Qwen4-35B-A3B-XeBit2.8"
+        }
+      }
+    },
+    {
+      "id": "qwen4-35a3-xebit4-1",
+      "name": "Qwen4-35B-A3B Compact",
+      "family": "Qwen4-35B-A3B",
+      "arch": "MoE 35B (3B active) \u00b7 40 layers GDN + QSA \u00b7 xe-serve XeBit",
+      "blurb": "Compact: about 18.1 GiB, small enough for a 24 GB card and with the most context to spare on a B70.",
+      "badge": "XE-SERVE \u00b7 COMPACT \u00b7 448K+ ON 1\u00d7 B70",
+      "tags": [
+        {
+          "t": "1\u00d7 B60",
+          "c": "green"
+        },
+        {
+          "t": "24 GB card",
+          "c": "cyan"
+        }
+      ],
+      "subtitle": "XeBit4.1 \u00b7 Compact \u00b7 about 18.1 GiB \u00b7 xe-serve",
+      "chips": [
+        "LLM",
+        "MoE",
+        "Reasoning",
+        "~18.1 GiB",
+        "xe-serve",
+        "1\u00d7 B60",
+        "24 GB card"
+      ],
+      "recommended_engine": "xeserve",
+      "recommendation": "Pick Compact for a 24 GB card, or on a B70 when you would rather have context and headroom than the last bit of weight precision. It is published today under its earlier name XeBit3.6m (17.5 GiB of weights), which this recipe serves; the XeBit4.1 cut replaces it. The context figures are VRAM estimates, not cookbook-validated measurements.",
+      "links": [
+        {
+          "label": "Hugging Face collection: the tiers, the shared PLE table, the DFlash-2 drafter and the looped adapter",
+          "url": "https://huggingface.co/collections/SergiioB/xe-serve-qwen4-35b-a3b-arc-pro-b50-b60-b70-6b13db5dbb20ee56eb44363f"
+        },
+        {
+          "label": "Shared half-size PLE table (ngram_lm4_row128.bin, 9.54 GiB): put its folder under a model folder and xe-serve uses it instead of the INT8 table",
+          "url": "https://huggingface.co/SergiioB/Qwen4-35B-A3B-PLE-Table"
+        },
+        {
+          "label": "DFlash-2 block drafter: downloaded with the checkpoint; serve with --dflash",
+          "url": "https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2"
+        },
+        {
+          "label": "Looped adapter (optional, third party): download its folder under a model folder, then --loop",
+          "url": "https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B"
+        }
+      ],
+      "recipes": {
+        "xeserve": {
+          "kind": "xeserve",
+          "why": "Less weight, more context on one card; the pick for a 24 GB card",
+          "tier": "XeBit4.1",
+          "tier_aliases": [
+            "XeBit3.6m"
+          ],
+          "served_model_name": "qwen4-35b-a3b-xebit4.1",
+          "rung": "Compact",
+          "size_gib": 18.1,
+          "ctx": 458752,
+          "ctx_max": 1048576,
+          "ctx_fit": {
+            "1xb60": 262144,
+            "1xb70": 458752,
+            "2xb50": 327680,
+            "2xb60": 983040,
+            "2xb70": 1048576
+          },
+          "ctx_note": "Context per card set, a VRAM fit and not a cookbook-validated serving context: 1\u00d7 B60 192K\u2013256K (default 256K, 192K with room to spare) \u00b7 1\u00d7 B70 448K and up \u00b7 2\u00d7 B50 320K \u00b7 2\u00d7 B60 960K \u00b7 2\u00d7 B70 1M. The 1M ceiling is the model's own limit. The cookbook measured XeBit4 to 80K on 1\u00d7 B70. On a card that drives the desktop the launcher lowers the default.",
+          "reasoning_effort": "high",
+          "reasoning_effort_supported": true,
+          "reasoning_effort_options": [
+            "off",
+            "low",
+            "high",
+            "xhigh"
+          ],
+          "spec": {
+            "method": "mtp",
+            "k": 1
+          },
+          "max_concurrent": 1,
+          "vision_supported": true,
+          "vision": false,
+          "vision_cost": {
+            "vram_mib": 851.8,
+            "scratch_gib": 0.15,
+            "ctx_cost": {
+              "1xb60": 45056,
+              "1xb70": 45056
+            },
+            "note": "the 27-layer BF16 vision encoder (qwen4_moe_vision) adds about 1.0 GiB of VRAM \u2014 851.8 MiB of weights plus about 0.15 GiB of scratch \u2014 which is about 44K tokens less context on 1\u00d7 B70 and costs nothing at 1M on 2\u00d7 B70."
+          },
+          "loop": {
+            "vram_mib": 22.8,
+            "depths": [
+              2,
+              3
+            ],
+            "depth": 3,
+            "search": "Looped-Qwen4-35B-A3B",
+            "repo": "sliderforthewin/Looped-Qwen4-35B-A3B",
+            "recommended": false,
+            "note": "+22.8 MiB of VRAM; not recommended below Standard (XeBit4.9)"
+          },
+          "draft": {
+            "search": "Qwen4-35B-A3B-Dflash2",
+            "download": {
+              "kind": "snapshot",
+              "repo": "RadixArk/Qwen4-35B-A3B-Dflash2",
+              "quant": "DFlash-2 block drafter (BF16, 0.74 GiB): serve with --dflash"
+            }
+          },
+          "fixed_flags": [
+            "--prefill-chunk",
+            "2048"
+          ],
+          "power": 230,
+          "recipe_ver": "2026-12-05",
+          "ctx_fit_safe": {
+            "1xb60": 196608
+          },
+          "download": {
+            "kind": "snapshot",
+            "repo": "SergiioB/Qwen4-35B-A3B-XeBit3.6m",
+            "exact": [
+              "Qwen4-35B-A3B-XeBit4.1",
+              "Qwen4-35B-A3B-XeBit3.6m"
+            ],
+            "quant_method": "hf_int4_g16",
+            "quant": "XeBit4.1 \u00b7 ~18.1 GiB of weights + the INT8 PLE table (19.4 GiB)",
+            "note": "Published under its earlier name XeBit3.6m (17.5 GiB of weights) until the XeBit4.1 cut is released; both record a tier this recipe serves. The download is the whole repository plus the DFlash-2 drafter, so it includes the INT8 n-gram table."
+          }
+        }
+      }
+    },
+    {
+      "id": "qwen4-35a3-xebit4-9",
+      "name": "Qwen4-35B-A3B Standard",
+      "family": "Qwen4-35B-A3B",
+      "arch": "MoE 35B (3B active) \u00b7 40 layers GDN + QSA \u00b7 xe-serve XeBit",
+      "blurb": "Standard: about 21.4 GiB. One B70 serves 384K\u2013448K of context and two B70s serve 1M.",
+      "badge": "XE-SERVE \u00b7 STANDARD \u00b7 1M ON 2\u00d7 B70",
+      "tags": [
+        {
+          "t": "1\u00d7 B70",
+          "c": "green"
+        },
+        {
+          "t": "2\u00d7 B70",
+          "c": "cyan"
+        },
+        {
+          "t": "448K on 1\u00d7 B70",
+          "c": "violet"
+        }
+      ],
+      "subtitle": "XeBit4.9 \u00b7 Standard \u00b7 about 21.4 GiB \u00b7 xe-serve",
+      "chips": [
+        "LLM",
+        "MoE",
+        "Reasoning",
+        "~21.4 GiB",
+        "xe-serve",
+        "1\u00d7 B70",
+        "2\u00d7 B70"
+      ],
+      "recommended_engine": "xeserve",
+      "recommendation": "The tier to pick on a B70 unless you want a smaller or a more precise one. It is published today as XeBit4 (20.1 GiB of weights), the tier the cookbook measured to 80K on one B70; this recipe serves it, and the XeBit4.9 cut replaces it. Contexts above 80K are VRAM estimates, not cookbook-validated measurements. The looped adapter is recommended from this tier up.",
+      "links": [
+        {
+          "label": "Hugging Face collection: the tiers, the shared PLE table, the DFlash-2 drafter and the looped adapter",
+          "url": "https://huggingface.co/collections/SergiioB/xe-serve-qwen4-35b-a3b-arc-pro-b50-b60-b70-6b13db5dbb20ee56eb44363f"
+        },
+        {
+          "label": "Shared half-size PLE table (ngram_lm4_row128.bin, 9.54 GiB): put its folder under a model folder and xe-serve uses it instead of the INT8 table",
+          "url": "https://huggingface.co/SergiioB/Qwen4-35B-A3B-PLE-Table"
+        },
+        {
+          "label": "DFlash-2 block drafter: downloaded with the checkpoint; serve with --dflash",
+          "url": "https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2"
+        },
+        {
+          "label": "Looped adapter (optional, third party): download its folder under a model folder, then --loop",
+          "url": "https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B"
+        }
+      ],
+      "recipes": {
+        "xeserve": {
+          "kind": "xeserve",
+          "why": "The everyday tier: full-quality weights with 448K of context on one B70",
+          "tier": "XeBit4.9",
+          "tier_aliases": [
+            "XeBit4"
+          ],
+          "served_model_name": "qwen4-35b-a3b-xebit4.9",
+          "rung": "Standard",
+          "size_gib": 21.4,
+          "ctx": 458752,
+          "ctx_max": 1048576,
+          "ctx_fit": {
+            "1xb70": 458752,
+            "2xb50": 327680,
+            "2xb60": 983040,
+            "2xb70": 1048576
+          },
+          "ctx_note": "Context per card set, a VRAM fit and not a cookbook-validated serving context: 1\u00d7 B70 384K\u2013448K (default 448K, 384K with room to spare) \u00b7 2\u00d7 B50 320K \u00b7 2\u00d7 B60 960K \u00b7 2\u00d7 B70 1M. The 1M ceiling is the model's own limit. The cookbook measured XeBit4 to 80K on 1\u00d7 B70. On a card that drives the desktop the launcher lowers the default.",
+          "reasoning_effort": "high",
+          "reasoning_effort_supported": true,
+          "reasoning_effort_options": [
+            "off",
+            "low",
+            "high",
+            "xhigh"
+          ],
+          "spec": {
+            "method": "mtp",
+            "k": 1
+          },
+          "max_concurrent": 1,
+          "vision_supported": true,
+          "vision": false,
+          "vision_cost": {
+            "vram_mib": 851.8,
+            "scratch_gib": 0.15,
+            "ctx_cost": {
+              "1xb70": 45056
+            },
+            "note": "the 27-layer BF16 vision encoder (qwen4_moe_vision) adds about 1.0 GiB of VRAM \u2014 851.8 MiB of weights plus about 0.15 GiB of scratch \u2014 which is about 44K tokens less context on 1\u00d7 B70 and costs nothing at 1M on 2\u00d7 B70."
+          },
+          "loop": {
+            "vram_mib": 22.8,
+            "depths": [
+              2,
+              3
+            ],
+            "depth": 3,
+            "search": "Looped-Qwen4-35B-A3B",
+            "repo": "sliderforthewin/Looped-Qwen4-35B-A3B",
+            "recommended": true,
+            "note": "+22.8 MiB of VRAM; recommended on this tier"
+          },
+          "draft": {
+            "search": "Qwen4-35B-A3B-Dflash2",
+            "download": {
+              "kind": "snapshot",
+              "repo": "RadixArk/Qwen4-35B-A3B-Dflash2",
+              "quant": "DFlash-2 block drafter (BF16, 0.74 GiB): serve with --dflash"
+            }
+          },
+          "fixed_flags": [
+            "--prefill-chunk",
+            "2048"
+          ],
+          "power": 230,
+          "recipe_ver": "2026-12-05",
+          "ctx_fit_safe": {
+            "1xb70": 393216
+          },
+          "download": {
+            "kind": "snapshot",
+            "repo": "SergiioB/Qwen4-35B-A3B-XeBit4",
+            "exact": [
+              "Qwen4-35B-A3B-XeBit4.9",
+              "Qwen4-35B-A3B-XeBit4"
+            ],
+            "quant_method": "hf_int4_g16",
+            "quant": "XeBit4.9 \u00b7 ~21.4 GiB of weights + the INT8 PLE table (19.4 GiB)",
+            "note": "Published as XeBit4 (20.1 GiB of weights) until the XeBit4.9 cut is released; both record a tier this recipe serves. The download is the whole repository, so it includes the INT8 n-gram table and the DFlash-2 drafter."
+          }
+        }
+      }
+    },
+    {
+      "id": "qwen4-35a3-xebit5-5",
+      "name": "Qwen4-35B-A3B High",
+      "family": "Qwen4-35B-A3B",
+      "arch": "MoE 35B (3B active) \u00b7 40 layers GDN + QSA \u00b7 xe-serve XeBit",
+      "blurb": "High: about 24.2 GiB. One B70 serves 256K\u2013320K of context; two B70s serve 1M.",
+      "badge": "XE-SERVE \u00b7 HIGH \u00b7 1M ON 2\u00d7 B70",
+      "tags": [
+        {
+          "t": "1\u00d7 B70",
+          "c": "green"
+        },
+        {
+          "t": "2\u00d7 B70",
+          "c": "cyan"
+        }
+      ],
+      "subtitle": "XeBit5.5 \u00b7 High \u00b7 about 24.2 GiB \u00b7 xe-serve",
+      "chips": [
+        "LLM",
+        "MoE",
+        "Reasoning",
+        "~24.2 GiB",
+        "xe-serve",
+        "1\u00d7 B70",
+        "2\u00d7 B70"
+      ],
+      "recommended_engine": "xeserve",
+      "recommendation": "Pick High when answer quality matters more than context on a single card. No public download is wired up for it yet: add the XeBit5.5 checkpoint folder to the model folders to serve it. Its context figures are VRAM estimates, not cookbook-validated measurements.",
+      "links": [
+        {
+          "label": "Hugging Face collection: the tiers, the shared PLE table, the DFlash-2 drafter and the looped adapter",
+          "url": "https://huggingface.co/collections/SergiioB/xe-serve-qwen4-35b-a3b-arc-pro-b50-b60-b70-6b13db5dbb20ee56eb44363f"
+        },
+        {
+          "label": "Shared half-size PLE table (ngram_lm4_row128.bin, 9.54 GiB): put its folder under a model folder and xe-serve uses it instead of the INT8 table",
+          "url": "https://huggingface.co/SergiioB/Qwen4-35B-A3B-PLE-Table"
+        },
+        {
+          "label": "DFlash-2 block drafter: downloaded with the checkpoint; serve with --dflash",
+          "url": "https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2"
+        },
+        {
+          "label": "Looped adapter (optional, third party): download its folder under a model folder, then --loop",
+          "url": "https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B"
+        }
+      ],
+      "recipes": {
+        "xeserve": {
+          "kind": "xeserve",
+          "why": "Higher-precision experts for better answers; less context on one card",
+          "tier": "XeBit5.5",
+          "tier_aliases": [],
+          "served_model_name": "qwen4-35b-a3b-xebit5.5",
+          "rung": "High",
+          "size_gib": 24.2,
+          "ctx": 327680,
+          "ctx_max": 1048576,
+          "ctx_fit": {
+            "1xb70": 327680,
+            "2xb50": 262144,
+            "2xb70": 1048576
+          },
+          "ctx_note": "Context per card set, a VRAM fit and not a cookbook-validated serving context: 1\u00d7 B70 256K\u2013320K (default 320K, 256K with room to spare) \u00b7 2\u00d7 B50 256K \u00b7 2\u00d7 B70 1M. The 1M ceiling is the model's own limit. The cookbook measured XeBit4 to 80K on 1\u00d7 B70. On a card that drives the desktop the launcher lowers the default.",
+          "reasoning_effort": "high",
+          "reasoning_effort_supported": true,
+          "reasoning_effort_options": [
+            "off",
+            "low",
+            "high",
+            "xhigh"
+          ],
+          "spec": {
+            "method": "mtp",
+            "k": 1
+          },
+          "max_concurrent": 1,
+          "vision_supported": true,
+          "vision": false,
+          "vision_cost": {
+            "vram_mib": 851.8,
+            "scratch_gib": 0.15,
+            "ctx_cost": {
+              "1xb70": 45056
+            },
+            "note": "the 27-layer BF16 vision encoder (qwen4_moe_vision) adds about 1.0 GiB of VRAM \u2014 851.8 MiB of weights plus about 0.15 GiB of scratch \u2014 which is about 44K tokens less context on 1\u00d7 B70 and costs nothing at 1M on 2\u00d7 B70."
+          },
+          "loop": {
+            "vram_mib": 22.8,
+            "depths": [
+              2,
+              3
+            ],
+            "depth": 3,
+            "search": "Looped-Qwen4-35B-A3B",
+            "repo": "sliderforthewin/Looped-Qwen4-35B-A3B",
+            "recommended": true,
+            "note": "+22.8 MiB of VRAM; recommended on this tier"
+          },
+          "draft": {
+            "search": "Qwen4-35B-A3B-Dflash2",
+            "download": {
+              "kind": "snapshot",
+              "repo": "RadixArk/Qwen4-35B-A3B-Dflash2",
+              "quant": "DFlash-2 block drafter (BF16, 0.74 GiB): serve with --dflash"
+            }
+          },
+          "fixed_flags": [
+            "--prefill-chunk",
+            "2048"
+          ],
+          "power": 230,
+          "recipe_ver": "2026-12-05",
+          "ctx_fit_safe": {
+            "1xb70": 262144
+          },
+          "search_name": "Qwen4-35B-A3B-XeBit5.5"
+        }
+      }
+    },
+    {
+      "id": "qwen4-35a3-xebit6-2",
+      "name": "Qwen4-35B-A3B Ultra",
+      "family": "Qwen4-35B-A3B",
+      "arch": "MoE 35B (3B active) \u00b7 40 layers GDN + QSA \u00b7 xe-serve XeBit",
+      "blurb": "Ultra: about 27.2 GiB. One B70 serves 160K\u2013192K of context; two B70s serve 1M.",
+      "badge": "XE-SERVE \u00b7 ULTRA \u00b7 1M ON 2\u00d7 B70",
+      "tags": [
+        {
+          "t": "1\u00d7 B70",
+          "c": "green"
+        },
+        {
+          "t": "2\u00d7 B70",
+          "c": "cyan"
+        }
+      ],
+      "subtitle": "XeBit6.2 \u00b7 Ultra \u00b7 about 27.2 GiB \u00b7 xe-serve",
+      "chips": [
+        "LLM",
+        "MoE",
+        "Reasoning",
+        "~27.2 GiB",
+        "xe-serve",
+        "1\u00d7 B70",
+        "2\u00d7 B70"
+      ],
+      "recommended_engine": "xeserve",
+      "recommendation": "Pick Ultra for the most precise experts that still fit a single B70, when 192K of context is enough. No public download is wired up for it yet: add the XeBit6.2 checkpoint folder to the model folders to serve it. Its context figures are VRAM estimates, not cookbook-validated measurements.",
+      "links": [
+        {
+          "label": "Hugging Face collection: the tiers, the shared PLE table, the DFlash-2 drafter and the looped adapter",
+          "url": "https://huggingface.co/collections/SergiioB/xe-serve-qwen4-35b-a3b-arc-pro-b50-b60-b70-6b13db5dbb20ee56eb44363f"
+        },
+        {
+          "label": "Shared half-size PLE table (ngram_lm4_row128.bin, 9.54 GiB): put its folder under a model folder and xe-serve uses it instead of the INT8 table",
+          "url": "https://huggingface.co/SergiioB/Qwen4-35B-A3B-PLE-Table"
+        },
+        {
+          "label": "DFlash-2 block drafter: downloaded with the checkpoint; serve with --dflash",
+          "url": "https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2"
+        },
+        {
+          "label": "Looped adapter (optional, third party): download its folder under a model folder, then --loop",
+          "url": "https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B"
+        }
+      ],
+      "recipes": {
+        "xeserve": {
+          "kind": "xeserve",
+          "why": "The most precise experts that still fit one B70; 192K of context on it",
+          "tier": "XeBit6.2",
+          "tier_aliases": [],
+          "served_model_name": "qwen4-35b-a3b-xebit6.2",
+          "rung": "Ultra",
+          "size_gib": 27.2,
+          "ctx": 196608,
+          "ctx_max": 1048576,
+          "ctx_fit": {
+            "1xb70": 196608,
+            "2xb60": 786432,
+            "2xb70": 1048576
+          },
+          "ctx_note": "Context per card set, a VRAM fit and not a cookbook-validated serving context: 1\u00d7 B70 160K\u2013192K (default 192K, 160K with room to spare) \u00b7 2\u00d7 B60 768K \u00b7 2\u00d7 B70 1M. The 1M ceiling is the model's own limit. The cookbook measured XeBit4 to 80K on 1\u00d7 B70. On a card that drives the desktop the launcher lowers the default.",
+          "reasoning_effort": "high",
+          "reasoning_effort_supported": true,
+          "reasoning_effort_options": [
+            "off",
+            "low",
+            "high",
+            "xhigh"
+          ],
+          "spec": {
+            "method": "mtp",
+            "k": 1
+          },
+          "max_concurrent": 1,
+          "vision_supported": true,
+          "vision": false,
+          "vision_cost": {
+            "vram_mib": 851.8,
+            "scratch_gib": 0.15,
+            "ctx_cost": {
+              "1xb70": 45056
+            },
+            "note": "the 27-layer BF16 vision encoder (qwen4_moe_vision) adds about 1.0 GiB of VRAM \u2014 851.8 MiB of weights plus about 0.15 GiB of scratch \u2014 which is about 44K tokens less context on 1\u00d7 B70 and costs nothing at 1M on 2\u00d7 B70."
+          },
+          "loop": {
+            "vram_mib": 22.8,
+            "depths": [
+              2,
+              3
+            ],
+            "depth": 3,
+            "search": "Looped-Qwen4-35B-A3B",
+            "repo": "sliderforthewin/Looped-Qwen4-35B-A3B",
+            "recommended": true,
+            "note": "+22.8 MiB of VRAM; recommended on this tier"
+          },
+          "draft": {
+            "search": "Qwen4-35B-A3B-Dflash2",
+            "download": {
+              "kind": "snapshot",
+              "repo": "RadixArk/Qwen4-35B-A3B-Dflash2",
+              "quant": "DFlash-2 block drafter (BF16, 0.74 GiB): serve with --dflash"
+            }
+          },
+          "fixed_flags": [
+            "--prefill-chunk",
+            "2048"
+          ],
+          "power": 230,
+          "recipe_ver": "2026-12-05",
+          "ctx_fit_safe": {
+            "1xb70": 163840
+          },
+          "search_name": "Qwen4-35B-A3B-XeBit6.2"
+        }
+      }
+    },
+    {
+      "id": "qwen4-35a3-xebit8-3",
+      "name": "Qwen4-35B-A3B Max",
+      "family": "Qwen4-35B-A3B",
+      "arch": "MoE 35B (3B active) \u00b7 40 layers GDN + QSA \u00b7 xe-serve XeBit",
+      "blurb": "Max: about 36.4 GiB of near-lossless INT8 weights. Needs two B70s in tensor parallel and serves 1M of context on them.",
+      "badge": "XE-SERVE \u00b7 MAX \u00b7 2\u00d7 B70 \u00b7 1M",
+      "tags": [
+        {
+          "t": "2\u00d7 B70",
+          "c": "cyan"
+        },
+        {
+          "t": "1M",
+          "c": "violet"
+        }
+      ],
+      "subtitle": "XeBit8.3 \u00b7 Max \u00b7 about 36.4 GiB \u00b7 xe-serve",
+      "chips": [
+        "LLM",
+        "MoE",
+        "Reasoning",
+        "~36.4 GiB",
+        "xe-serve",
+        "2\u00d7 B70",
+        "tensor parallel"
+      ],
+      "recommended_engine": "xeserve",
+      "recommendation": "Pick Max on two B70s for the reference-quality tier and the full 1M context. It does not fit a single card. No public download is wired up for it yet: add the XeBit8.3 checkpoint folder to the model folders to serve it. Its context figures are VRAM estimates, not cookbook-validated measurements.",
+      "links": [
+        {
+          "label": "Hugging Face collection: the tiers, the shared PLE table, the DFlash-2 drafter and the looped adapter",
+          "url": "https://huggingface.co/collections/SergiioB/xe-serve-qwen4-35b-a3b-arc-pro-b50-b60-b70-6b13db5dbb20ee56eb44363f"
+        },
+        {
+          "label": "Shared half-size PLE table (ngram_lm4_row128.bin, 9.54 GiB): put its folder under a model folder and xe-serve uses it instead of the INT8 table",
+          "url": "https://huggingface.co/SergiioB/Qwen4-35B-A3B-PLE-Table"
+        },
+        {
+          "label": "DFlash-2 block drafter: downloaded with the checkpoint; serve with --dflash",
+          "url": "https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2"
+        },
+        {
+          "label": "Looped adapter (optional, third party): download its folder under a model folder, then --loop",
+          "url": "https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B"
+        }
+      ],
+      "recipes": {
+        "xeserve": {
+          "kind": "xeserve",
+          "why": "Near-lossless INT8 weights; needs two B70s and serves 1M of context on them",
+          "tier": "XeBit8.3",
+          "tier_aliases": [],
+          "served_model_name": "qwen4-35b-a3b-xebit8.3",
+          "rung": "Max",
+          "size_gib": 36.4,
+          "ctx": 1048576,
+          "ctx_max": 1048576,
+          "ctx_fit": {
+            "2xb60": 327680,
+            "2xb70": 1048576
+          },
+          "ctx_note": "Context per card set, a VRAM fit and not a cookbook-validated serving context: 2\u00d7 B70 1M (this tier needs two cards) \u00b7 2\u00d7 B60 320K. The 1M ceiling is the model's own limit. The cookbook measured XeBit4 to 80K on 1\u00d7 B70. On a card that drives the desktop the launcher lowers the default.",
+          "reasoning_effort": "high",
+          "reasoning_effort_supported": true,
+          "reasoning_effort_options": [
+            "off",
+            "low",
+            "high",
+            "xhigh"
+          ],
+          "spec": {
+            "method": "mtp",
+            "k": 1
+          },
+          "max_concurrent": 1,
+          "vision_supported": true,
+          "vision": false,
+          "vision_cost": {
+            "vram_mib": 851.8,
+            "scratch_gib": 0.15,
+            "ctx_cost": {
+              "1xb70": 45056
+            },
+            "note": "the 27-layer BF16 vision encoder (qwen4_moe_vision) adds about 1.0 GiB of VRAM \u2014 851.8 MiB of weights plus about 0.15 GiB of scratch \u2014 which is about 44K tokens less context on 1\u00d7 B70 and costs nothing at 1M on 2\u00d7 B70."
+          },
+          "loop": {
+            "vram_mib": 22.8,
+            "depths": [
+              2,
+              3
+            ],
+            "depth": 3,
+            "search": "Looped-Qwen4-35B-A3B",
+            "repo": "sliderforthewin/Looped-Qwen4-35B-A3B",
+            "recommended": true,
+            "note": "+22.8 MiB of VRAM; recommended on this tier"
+          },
+          "draft": {
+            "search": "Qwen4-35B-A3B-Dflash2",
+            "download": {
+              "kind": "snapshot",
+              "repo": "RadixArk/Qwen4-35B-A3B-Dflash2",
+              "quant": "DFlash-2 block drafter (BF16, 0.74 GiB): serve with --dflash"
+            }
+          },
+          "fixed_flags": [
+            "--prefill-chunk",
+            "2048"
+          ],
+          "power": 230,
+          "recipe_ver": "2026-12-05",
+          "search_name": "Qwen4-35B-A3B-XeBit8.3",
+          "tp": 2,
+          "gpus": [
+            0,
+            1
+          ]
         }
       }
     },

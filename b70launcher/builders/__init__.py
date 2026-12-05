@@ -23,6 +23,7 @@ from .exl3 import build_exl3
 from .xestrata import build_xestrata
 from .strata import build_strata
 from .strata_hy4 import build_strata_hy4
+from .xeserve import build_xeserve
 CUSTOM_TEMPLATES = {
     "llamacpp": {"kind": "gguf", "image": "ghcr.io/ggml-org/llama.cpp:server-intel-b11429@sha256:3353d968ed8987612b7859828d14d205413567baafed00a90d71d0c23e63d7ba",
                  "ctx": 32768, "power": 150, "kv_options": list(common.KV_LLAMACPP),
@@ -128,6 +129,8 @@ def _kind_builder(kind):
         return build_strata
     if kind == "strata-hy4":
         return build_strata_hy4
+    if kind == "xeserve":
+        return build_xeserve
     return None
 
 
@@ -188,11 +191,15 @@ def build(cfg):
         if det and det.get("variant"):
             warns.append(f"using your local \"{det.get('found_name')}\" — recipe default was "
                          f"{dl.get('name') or dl.get('search') or dl.get('dest') or 'the listed quant'}")
-        if cfg.get("use_docker") is False and not (
-            recipe.get("kind", "").startswith("gguf")
-            or recipe.get("kind") in ("xestrata", "vllm-native")
-        ):
+        if cfg.get("use_docker") is False and recipe.get("kind", "") not in common.NATIVE_KINDS \
+                and not recipe.get("kind", "").startswith("gguf"):
             warns.append("--native ignored: this engine only runs in a container.")
+        if cfg.get("use_docker") is True and recipe.get("kind") == "xeserve":
+            warns.append("--docker ignored: xe-serve is a native engine and never runs in a container.")
+        if (cfg.get("loop") is not None or cfg.get("loop_depth") is not None) \
+                and recipe.get("kind", "") != "xeserve":
+            # never drop half of a request without a word
+            warns.append("--loop / --loop-depth ignored: only xe-serve recipes take a looped adapter.")
         b = Bld(cfg, model, engine, recipe, det, warns)
         builder = _kind_builder(recipe.get("kind", ""))
         if builder is None:
@@ -222,6 +229,10 @@ def build(cfg):
             "isolation": common.isolation(bool(out.get("native")), out.get("docker_sock", ""), image),
             "image_hint": out.get("image_hint") or "",
             "artifact_mib": round(artifact_mib, 1) if artifact_mib else None,
+            # a recipe with a context per card set: what fits with room to spare
+            "ctx_safe_fit": out.get("ctx_safe_fit"),
+            # what the vision encoder costs this launch (xe-serve recipes)
+            "vision": out.get("vision"),
         }
     except BuildError as e:
         return _refused(cfg, model, engine, str(e), warns)
@@ -233,8 +244,12 @@ def build(cfg):
 def _refused(cfg, model, engine, message, warns, code="build_error", title=None, next_step=(), details=None):
     """A build that cannot produce a plan: the message the callers always
     read, plus the launch_errors fields so the CLI and the app can say what
-    to do (see ``launch_errors.LaunchFailure.as_dict``)."""
+    to do (see ``launch_errors.LaunchFailure.as_dict``). ``native`` travels
+    with the refusal too: the app reads it to show the blockers that apply."""
+    recipe = ((model or {}).get("recipes") or {}).get(engine) or {}
     out = {"error": message, "warnings": warns, "model_id": (model or {}).get("id") or cfg.get("model_id"),
+           "engine": engine, "kind": recipe.get("kind", ""),
+           "native": recipe.get("kind", "") in common.NATIVE_KINDS,
            "error_code": code, "error_title": title or launch_errors.TITLES.get(code, "Launch failed"),
            "error_next": list(next_step)}
     out.update(details or {})

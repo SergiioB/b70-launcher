@@ -15,6 +15,96 @@ BLOCKED_ENV = re.compile(
 
 ENGINES = ("openvino", "vllm", "llamacpp", "exl3", "strata")
 
+# Recipe kinds that run as a process on this PC and never need Docker: the
+# preflight's Docker blockers do not apply to them (hardware.blockers_by_kind
+# keeps the "native" set), and --native / --docker are not an error for them.
+NATIVE_KINDS = ("xestrata", "vllm-native", "xeserve")
+
+# Context ceiling when a recipe names none. The XeStrata recipes legitimately
+# go past the 256K house default (see max_ctx).
+HOUSE_CTX_MAX = 262144
+XESTRATA_CTX_MAX = 350000
+
+
+def max_ctx(recipe):
+    """Largest context a recipe accepts: its own ``ctx_max`` (a recipe may
+    raise the house default: XeStrata's 350K, a 1M-native checkpoint), else
+    the house ceiling. One rule for the builder and the CLI's range check."""
+    kind = str(recipe.get("kind") or "")
+    house = XESTRATA_CTX_MAX if kind == "xestrata" else HOUSE_CTX_MAX
+    try:
+        return max(int(recipe.get("ctx_max") or 0), house)
+    except (TypeError, ValueError):
+        return house
+
+
+# Card classes a recipe's ``ctx_fit`` table is keyed by. The B70 is the card
+# this launcher identifies by PCI ID; the others are named by visible memory,
+# which is what a context fit depends on (such cards resolve a preview's
+# default, and are still refused for a real launch: see gpu_not_b70).
+CARD_CLASSES = (("b70", 30 * 1024), ("b60", 20 * 1024), ("b50", 12 * 1024))
+
+
+def card_class(device):
+    """``b70`` / ``b60`` / ``b50`` for one preflight device, or None."""
+    if device.get("b70"):
+        return "b70"
+    mib = device.get("vram_total_mib") or 0
+    try:
+        mib = float(mib)
+    except (TypeError, ValueError):
+        return None
+    return next((name for name, floor in CARD_CLASSES if mib >= floor), None)
+
+
+def topology_key(devices):
+    """``<count>x<class>`` for cards of one kind (``2xb70``), else None: no
+    cards, an unclassifiable card, or a mix has no row in any fit table."""
+    devices = list(devices)
+    classes = {card_class(d) for d in devices}
+    if not devices or len(classes) != 1 or None in classes:
+        return None
+    return f"{len(devices)}x{classes.pop()}"
+
+
+def fit_table(recipe, field="ctx_fit"):
+    """A recipe's context-per-card-set table as ``{topology: tokens}``, or {}
+    when it has none a launch may use. Every row must name a topology and a
+    whole, positive context; anything else ignores the whole table (a recipe
+    is data, not code). ``ctx_fit`` holds the defaults; ``ctx_fit_safe`` the
+    contexts that fit with room to spare (the low end of a measured range)."""
+    table = recipe.get(field)
+    if not isinstance(table, dict) or not table:
+        return {}
+    out = {}
+    for key, value in table.items():
+        if not isinstance(key, str) or not re.fullmatch(r"[1-8]x[a-z0-9]{2,8}", key):
+            return {}
+        if isinstance(value, bool) or not isinstance(value, int) or value < 512:
+            return {}
+        out[key] = value
+    return out
+
+
+def ctx_fit(recipe, devices):
+    """The context a recipe's ``ctx_fit`` table gives for exactly these cards:
+    ``(tokens, source, safe)``, or None when the table cannot say.
+
+    ``safe`` is the ``ctx_fit_safe`` row for the same cards (the context that
+    fits with room to spare), or None. A row for this card combination is
+    used as is. Cards the table has no row for get its smallest listed fit —
+    never more than a listed card holds — and say so; with no cards known the
+    recipe's own ``ctx`` stays the default."""
+    table = fit_table(recipe)
+    devices = [d for d in devices if isinstance(d, dict)]
+    if not table or not devices:
+        return None
+    key = topology_key(devices)
+    if key in table:
+        return table[key], f"max-fitting context for {key}", fit_table(recipe, "ctx_fit_safe").get(key)
+    return min(table.values()), "smallest context the recipe lists for any card set", None
+
+
 # KV dtypes vLLM accepts on this stack
 KV_VLLM = ("fp8", "fp8_e4m3", "fp8_e5m2", "fp16", "bf16", "auto")
 KV_LLAMACPP = ("q8_0", "q5_0/q4_1", "q8_0/q4_1", "f16")
@@ -303,7 +393,7 @@ def default_gpus(recipe, preflight=None):
 # how many cards each kind can actually use (audit M5: honest messages)
 MAX_GPUS = {"ovms": 1, "exl3": 1, "vllm": 2, "vllm-tp2": 2, "vllm-arext": 1,
             "vllm-mtp": 1, "vllm-dflash": 1, "vllm-autoround": 2,
-            "gguf": 2, "gguf-tiered": 2, "xestrata": 2, "strata": 2, "strata-hy4": 2}
+            "gguf": 2, "gguf-tiered": 2, "xestrata": 2, "strata": 2, "strata-hy4": 2, "xeserve": 2}
 
 
 def gmu_str(b, gmu):
@@ -340,18 +430,14 @@ class Bld:
             self.ctx = recipe["ctx_max"]
         # the recipe ceiling also raises the absolute sanity bound (vllm-native
         # fp8-KV recipes legitimately go past the 256K house default)
-        try:
-            max_ctx = max(int(recipe.get("ctx_max") or 0),
-                          350000 if recipe.get("kind") == "xestrata" else 262144)
-        except (TypeError, ValueError):
-            max_ctx = 350000 if recipe.get("kind") == "xestrata" else 262144
+        ceiling = max_ctx(recipe)
         # name the offending field — the user sees these in the UI status line
         if not 1 <= self.port <= 65535:
             raise BuildError(f"Port must be between 1 and 65535 (got {self.port}).")
         if not 1 <= self.slots <= 128:
             raise BuildError(f"Parallel slots must be between 1 and 128 (got {self.slots}).")
-        if not 512 <= self.ctx <= max_ctx:
-            raise BuildError(f"Context must be between 512 and {max_ctx} tokens (got {self.ctx}).")
+        if not 512 <= self.ctx <= ceiling:
+            raise BuildError(f"Context must be between 512 and {ceiling} tokens (got {self.ctx}).")
         gpus = cfg.get("gpus")
         # the machine decides when the caller did not: one policy for the CLI,
         # the picker, the API default and the app
@@ -374,7 +460,7 @@ class Bld:
             if self.max_gpus < 2:
                 warns.append(f"{engine} serves a single GPU — using GPU {gpus[0]}; extra device selections are ignored.")
                 self.gpus = gpus[:1]
-            elif self.kind.startswith("gguf") or self.kind in ("vllm", "vllm-tp2", "vllm-autoround"):
+            elif self.kind.startswith("gguf") or self.kind in ("vllm", "vllm-tp2", "vllm-autoround", "xeserve"):
                 warns.append("Dual-card B70 execution enabled: multi-GPU tensor-split or tensor-parallel active.")
                 warns.append("Two-card configuration is experimental and requires matching B70 GPUs, verified device order, sufficient PCIe bandwidth, and engine support.")
         self.envargs, self.extra_env = parse_extra_env(cfg, warns)
@@ -439,6 +525,25 @@ class Bld:
             # whether the cap really lowers this engine's budget is only known once
             # the builder ran (gmu_str): build() writes the one display sentence
             self.display_adjustments = adjustments
+        # a recipe that lists a context per card set gets the one for the cards
+        # actually selected — the caller's own context is kept as given
+        self.fit_from_table = False   # the context came from the recipe's ctx_fit
+        self.ctx_safe_fit = None      # that card set's "fits with room" context, if listed
+        if not cfg.get("ctx"):
+            fit = ctx_fit(self.recipe, self.selected_devices())
+            if fit:
+                value, source, safe = fit
+                self.fit_from_table, self.ctx_safe_fit = True, safe
+                if self.display_gpus:
+                    # the fit assumed a free card; the desktop holds VRAM it counted
+                    lowered = safe if safe and safe < value else max(512, value // 2)
+                    self.display_adjustments.append(f"context lowered to {lowered:,} (sized for a free card)")
+                    value = lowered
+                    source += ", lowered on a card that drives the desktop"
+                value = min(value, max_ctx(self.recipe))
+                # the label says where the number came from, also when the row
+                # happens to equal the recipe's own default
+                self.ctx, self.ctx_source = value, source
         # power is advisory only: never applied, only warned against the cap
         watts = recipe.get("power")
         if watts:
@@ -446,3 +551,8 @@ class Bld:
             if sel_dev and sel_dev.get("power_cap_w") and watts > sel_dev["power_cap_w"]:
                 warns.append(f"recipe targets {watts}W, above this card's current {sel_dev['power_cap_w']}W hwmon cap — "
                              "the launcher never changes power settings; benchmark claims above the cap will not reproduce.")
+
+    def selected_devices(self):
+        """Preflight rows of the cards this launch uses, in selection order."""
+        devices = self.preflight.get("devices") or []
+        return [devices[g] for g in self.gpus if g < len(devices)]

@@ -28,6 +28,7 @@ UA = {"User-Agent": f"b70-launcher/{paths.VERSION}"}
 # settings-override keys a user edit may set (everything else ships read-only)
 OVERRIDE_KEYS = ("scan_dirs", "models_dir", "ovms_repo", "llama_bin", "vllm_venv",
                  "exl3_data_root", "strata_root", "strata_data", "strata_hy4_root", "xestrata_root",
+                 "xeserve_bin", "xeserve_vision",
                  "open_with", "sync_clients",
                  "pcie_links")
 
@@ -36,14 +37,17 @@ REMOTE_MODEL_FIELDS = ("recommended_engine", "recommendation", "badge", "blurb",
                        "subtitle", "tags", "chips", "brand", "family")
 
 # recipe fields a published update may tune. Exec-shaping keys (image,
-# docker_sock, llama_bin, fixed_flags, serve_config, kind, env, and the Strata
+# docker_sock, llama_bin, fixed_flags, serve_config, kind, env, the Strata
 # paths strata_bin, strata_python, strata_pack, strata_mtp, expert_profile,
-# mtp_draft_vocab) and host-path keys (model_path, gguf, source_model) never come
+# mtp_draft_vocab, and the xe-serve tier / draft / loop / vision_cost blocks)
+# and host-path keys (model_path, gguf, source_model, ngram_table) never come
 # from the wire: they would let a catalog swap the binary/image, pick the docker
 # socket, append container argv, set engine env or remount host paths. Everything
 # else merges over the local recipe. `inner_port` only moves the container-side
 # end of the 127.0.0.1 publish and is refused unless it is a TCP port
-# (builders.common.inner_port).
+# (builders.common.inner_port). `ctx_fit` / `ctx_fit_safe` are the context a
+# recipe gives each card set, so a measurement can retune them without an app
+# update; a malformed table is dropped rather than merged.
 REMOTE_RECIPE_FIELDS = ("ctx", "ctx_max", "ctx_note", "ctx_safe", "power", "dtype",
                         "kv", "kv_options", "prefill_options", "prefix_caching", "prefix_caching_note",
                         "download", "spec_tokens", "spec_p_min", "speculative",
@@ -51,18 +55,20 @@ REMOTE_RECIPE_FIELDS = ("ctx", "ctx_max", "ctx_note", "ctx_safe", "power", "dtyp
                         "offload_tensors", "tool_parser", "reasoning_parser",
                         "cim_long_ctx", "search_name", "inner_port", "tp",
                         "perf", "topology", "recipe_ver", "gmu", "gmu_safe", "gmu_safe_budget",
-                        "cookbook_url", "why")
+                        "cookbook_url", "why", "ctx_fit", "ctx_fit_safe", "max_concurrent",
+                        "reasoning_effort")
 _MODEL_ID_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 _ENGINE_RE = re.compile(r"[A-Za-z0-9_-]{1,32}")
 _DRAFT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.gguf", re.I)
+_FIT_ROW_RE = re.compile(r"[1-8]x[a-z0-9]{2,8}")
 
 # Types a published field must have. A recipe is data, so a wrong type is a rejected field,
 # not an exception inside a builder (and never a non-string inside a docker argv).
-_INT_FIELDS = ("ctx", "ctx_max", "ctx_safe", "spec_tokens", "inner_port", "tp")
+_INT_FIELDS = ("ctx", "ctx_max", "ctx_safe", "spec_tokens", "inner_port", "tp", "max_concurrent")
 _NUM_FIELDS = ("power", "spec_p_min", "gmu", "gmu_safe", "gmu_safe_budget")
 _STR_FIELDS = ("ctx_note", "dtype", "kv", "prefill", "split_mode", "tensor_split", "offload_tensors",
                "tool_parser", "reasoning_parser", "search_name", "cim_long_ctx", "recipe_ver", "perf", "topology",
-               "cookbook_url", "why")
+               "cookbook_url", "why", "reasoning_effort")
 
 
 def _field_type_ok(name, value):
@@ -166,6 +172,13 @@ def _sanitize_remote_recipe(r):
         out.pop("download")
     for key in ("kv_options", "prefill_options"):
         if key in out and not (isinstance(out[key], list) and all(isinstance(v, str) for v in out[key])):
+            out.pop(key)
+    # a context-per-card-set table: {topology: whole positive tokens}, nothing else
+    for key in ("ctx_fit", "ctx_fit_safe"):
+        table = out.get(key)
+        if key in out and not (isinstance(table, dict) and table and all(
+                isinstance(k, str) and _FIT_ROW_RE.fullmatch(k) and isinstance(v, int)
+                and not isinstance(v, bool) and v >= 512 for k, v in table.items())):
             out.pop(key)
     dm = r.get("draft_model")  # bare artifact names only — resolved via scan
     if dm is not None and _DRAFT_RE.fullmatch(str(dm)):

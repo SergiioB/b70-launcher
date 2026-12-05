@@ -93,6 +93,8 @@ FIRST_LOAD_NOTES = {
     "xestrata": "First load builds engine caches: usually several minutes; later loads are faster.",
     "gguf": "First load compiles SYCL kernels: usually one to three minutes; later loads are faster.",
     "ovms": "First load builds the model cache: usually a few minutes; later loads are faster.",
+    "xeserve": "First load reads the weights and the n-gram table from disk before the engine serves; "
+               "a cold disk cache makes it slower than later loads.",
 }
 FIRST_LOAD_DEFAULT = ("First load of this engine: usually several minutes; "
                       "later loads are faster.")
@@ -500,8 +502,9 @@ def docker_missing():
     return LaunchFailure(
         "docker_missing",
         "The `docker` command is not on this computer. Every engine that runs in a "
-        "container needs it, so nothing can launch.",
-        [f"Install Docker Engine: {DOCS_DOCKER}",
+        "container needs it, so none of those can launch. A native engine — a local "
+        "llama.cpp binary, a vLLM venv, XeStrata, xe-serve — launches without it.",
+        [f"Install Docker Engine: {DOCS_DOCKER} to run the container engines",
          "Start it and make it start at boot: `sudo systemctl enable --now docker`",
          "Check with `docker info`, then `b70 doctor`."])
 
@@ -1005,6 +1008,7 @@ _BAD_FLAG_RULES = (
     ("", r"error: (?:unknown|unrecognized|invalid) (?:command[- ]line )?(?:argument|option|parameter|flag)"),
     ("", r"Error: Invalid parameter"),
     ("", r"Error: unknown command line option"),
+    ("arg", r"Unknown CLI flag: (?P<arg>--[\w.-]+)"),
 )
 _FILE_RULES = (
     ("model", r"FileNotFoundError: \[Errno 2\] No such file or directory: '(?P<path>[^']+)'"),

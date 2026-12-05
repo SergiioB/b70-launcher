@@ -80,6 +80,9 @@ HF_APPROVED_REPOS = {
     "thinkingmachines/Inkling-2-Mini",
     "caveman-so/caveling-2-mini",
     "strata-engine/Hy4-Flash-Strata",
+    "SergiioB/Qwen4-35B-A3B-XeBit3.6m",
+    "SergiioB/Qwen4-35B-A3B-XeBit4",
+    "RadixArk/Qwen4-35B-A3B-Dflash2",
 }
 
 SPACE_HEADROOM = 1.05  # require free >= remaining bytes * 1.05

@@ -119,6 +119,19 @@ def read_quant_method(model_dir):
     return None
 
 
+def read_tier(model_dir):
+    """The tier a checkpoint records for itself — ``config.json`` →
+    ``quantization_config.tier`` — or None when it does not say. A folder name
+    is never taken for a tier: the artifact's own record is what counts."""
+    import json
+    try:
+        cfg = json.loads((Path(model_dir) / "config.json").read_text())
+        tier = (cfg.get("quantization_config") or {}).get("tier")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return tier.strip() if isinstance(tier, str) and tier.strip() else None
+
+
 def read_exl3_bits(model_dir):
     """Set of trellis bit widths (K) in an EXL3 artifact, from
     quantization_config.json tensor_storage (trellis last dim = 16*K).
@@ -227,6 +240,7 @@ def _walk_root(root, items, deadline):
                 "repo_hint": f"{Path(dirpath).parent.name}/{Path(dirpath).name}",
                 "ctx": read_ctx_from_config(cfg) if cfg.is_file() else None,
                 "quant_method": read_quant_method(dirpath),
+                "tier": read_tier(dirpath),
             })
             continue
         if Path(dirpath).name.startswith("models--"):
@@ -276,6 +290,7 @@ def _hf_snapshot_entry(snapdir, repo_res, org, repo):
             "repo_hint": f"{org}/{repo}",
             "ctx": read_ctx_from_config(cfg) if "config.json" in names else None,
             "quant_method": read_quant_method(snapdir),
+            "tier": read_tier(snapdir),
             "size_mib": _dir_size_mib(Path(snapdir).parent.parent / "blobs"),
             "hf_repo_dir": str(Path(snapdir).parent.parent)}
 
@@ -440,6 +455,30 @@ def _first_nonempty(*vals):
     return ""
 
 
+def _recipe_tiers(recipe):
+    """Lowercased tier names a recipe serves: ``tier`` plus ``tier_aliases``
+    (the earlier names a checkpoint may record). Empty for a recipe that
+    pins no tier."""
+    return {t.lower() for t in _tier_names(recipe)}
+
+
+def _tier_names(recipe):
+    """The tier names a recipe serves, as written: ``tier`` first."""
+    names = [recipe.get("tier")] + _as_list(recipe.get("tier_aliases"))
+    return [str(t).strip() for t in names if str(t or "").strip()]
+
+
+def _tier_matches(hit, norm_name, want):
+    """Whether a scanned artifact is one of the tiers ``want`` names. Its own
+    record decides (``config.json`` → ``quantization_config.tier``); only an
+    artifact that records none is judged by its folder name, which must then
+    end with a served tier's name (``…-XeBit4.9`` is not ``…-XeBit4``)."""
+    recorded = str((hit.get("tier") if isinstance(hit, dict) else "") or "").strip().lower()
+    if recorded:
+        return recorded in want
+    return any(norm_name.endswith(_norm(t)) for t in want)
+
+
 def _detect_impl(model, engine):
     """Match a recipe to an on-disk artifact: exact identity first, else same
     model family filtered by format/quant. Returns (detection, reason)."""
@@ -464,10 +503,13 @@ def _detect_impl(model, engine):
     # (audit M1 — the spurious "variant" warning)
     ident = {_norm(x) for x in
              (_as_list(dl.get("dest")) + _as_list(dl.get("search")) + _as_list(dl.get("name"))
-              + _as_list(r.get("search_name"))
+              + _as_list(dl.get("exact")) + _as_list(r.get("search_name"))
               + [str(dl.get("repo") or "").split("/")[-1]]
               + _as_list(r.get("source_model") if not str(r.get("source_model") or "").startswith("http") else "")) if x}
     want_quant = dl.get("quant_method")  # quant-pinned recipe (audit M2)
+    # a tier-pinned recipe serves the tiers its artifact may record (the
+    # current name and the earlier names it was published under)
+    want_tiers = _recipe_tiers(r)
 
     def wrap(name, hit, exact):
         path = hit if isinstance(hit, str) else hit["path"]
@@ -512,8 +554,14 @@ def _detect_impl(model, engine):
                 akind = "openvino" if engine == "openvino" else ("exl3" if engine == "exl3" else "vllm")
                 return wrap(dp.name, str(dp) if dp.is_file() else {"path": str(dp), "ctx": c_val, "kind": akind}, True), ""
 
-    if want and want in pool:
-        return wrap(want, pool[want], True), ""
+    # exact identities: download.name, then every name download.exact lists (a
+    # tier also published under an earlier name). A folder is only trusted as
+    # far as its own record agrees: one named after a served tier whose
+    # checkpoint records another is passed over, not served.
+    for exact_name in ([want] if want else []) + [str(x).lower() for x in _as_list(dl.get("exact"))]:
+        if exact_name in pool and (not want_tiers
+                                   or _tier_matches(pool[exact_name], _norm(exact_name), want_tiers)):
+            return wrap(exact_name, pool[exact_name], True), ""
     prefer = [_norm(p) for p in _as_list(dl.get("prefer"))]
     exclude = [_norm(x) for x in _as_list(dl.get("exclude")) if _norm(x)]
     cands = []
@@ -534,6 +582,12 @@ def _detect_impl(model, engine):
                     and hit["quant_method"] != str(want_quant).lower():
                 if family:
                     near.append(f"\"{name}\" is {hit['quant_method']}, this recipe pins {str(want_quant).lower()}")
+                continue
+            # a tier-pinned recipe never takes a checkpoint of another tier
+            if want_tiers and not _tier_matches(hit, nn, want_tiers):
+                if family:
+                    near.append(f"\"{name}\" is tier {hit.get('tier') or 'unrecorded'}, this recipe serves "
+                                + "/".join(_tier_names(r)))
                 continue
         if name.startswith("mmproj"):
             continue  # vision sidecar is never the model itself
@@ -593,7 +647,8 @@ def recipe_needs(model, engine, det=None):
 
     [{setting, hint}] — empty when the recipe is ready to launch or download:
     * a native-engine recipe needs its checkout setting (xestrata_root,
-      strata_root) when unset;
+      strata_root) when unset, and an xe-serve recipe needs the xe-serve
+      program (found, or named by xeserve_bin);
     * a recipe with no download repo, no direct artifact path and nothing
       detected on disk needs the model's location — `model_path` via
       recipe_overrides, or its folder added to the model folders.
@@ -607,6 +662,15 @@ def recipe_needs(model, engine, det=None):
     setting = KIND_SETTINGS.get(str(recipe.get("kind") or ""))
     if setting and not str(catalog.SETTINGS.get(setting[0]) or "").strip():
         out.append({"setting": setting[0], "hint": setting[1]})
+    if str(recipe.get("kind") or "") == "xeserve":
+        # xe-serve has no container to fall back on: its program is required,
+        # and the same lookup the builder uses says whether this host has it
+        from .builders.xeserve import xeserve_binary  # lazy: builders import scan
+        binary, problem = xeserve_binary()
+        if binary is None:
+            out.append({"setting": "xeserve_bin", "hint": (problem + " — ") if problem else
+                        ("the xe-serve program: install it at ~/.local/bin/xe-serve, put it on PATH, "
+                         "or set its path here — ")})
     if not det:
         dl = recipe.get("download") or {}
         has_direct = any(
