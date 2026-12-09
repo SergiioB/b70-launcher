@@ -347,6 +347,8 @@ dl.spec dt{color:var(--subtle);font-size:var(--small)}
 dl.spec dd{margin:0;overflow-wrap:anywhere;font-size:var(--small)}
 dl.spec dd.mono{font-family:var(--mono);font-size:var(--caption)}
 .tags{display:flex;gap:6px;flex-wrap:wrap;margin-block-start:4px}
+.link-list{margin:4px 0 0;padding-inline-start:18px;font-size:var(--small);overflow-wrap:anywhere}
+.link-list li{margin-block:2px}
 
 /* download confirmation */
 .confirmation{padding:14px;background:var(--raised);border:1px solid var(--input-border);border-radius:10px;margin-block:14px}
@@ -601,6 +603,23 @@ button.stop:hover:not(:disabled){background:var(--err);color:#fff;border-color:v
             <button type="button" role="radio" data-pill="true" aria-checked="false">On</button>
             <button type="button" role="radio" data-pill="false" aria-checked="false">Off</button>
           </div>
+          <p class="hint" id="vision-hint" hidden></p>
+        </div>
+        <div class="field" id="effort-field" hidden>
+          <label for="effort">Thinking effort</label>
+          <select id="effort" aria-describedby="effort-hint"></select>
+          <p class="hint" id="effort-hint"></p>
+        </div>
+        <div class="field" id="loop-field" hidden>
+          <span class="flabel" id="loop-label">Looped adapter <span class="hint-inline" id="loop-inline"></span></span>
+          <input type="checkbox" id="loop" hidden aria-labelledby="loop-label">
+          <div class="seg" id="loop-pills" role="radiogroup" aria-labelledby="loop-label" data-pill-for="loop">
+            <button type="button" role="radio" data-pill="true" aria-checked="false">On</button>
+            <button type="button" role="radio" data-pill="false" aria-checked="false">Off</button>
+          </div>
+          <label for="loop-depth">Loop depth</label>
+          <select id="loop-depth"></select>
+          <p class="hint" id="loop-hint"></p>
         </div>
         <div class="field" id="prefill-field" hidden>
           <label for="prefill">Prefill</label>
@@ -656,7 +675,7 @@ const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&
 const S={state:null,scan:null,model:null,engine:null,servers:[],downloads:{},plan:null,downloadPlan:null,
   request:false,action:'',logTimer:null,logOffset:null,selection:0,polled:false,power:[],tails:{},
   dialogKind:'',updateError:'',restarting:'',
-  sig:{},gpuDraft:{},visionDraft:{},openFail:{},lastEngine:{},collapsed:loadCollapsed()};
+  sig:{},gpuDraft:{},visionDraft:{},effortDraft:{},loopDraft:{},openFail:{},lastEngine:{},collapsed:loadCollapsed()};
 const LIVE=['starting','running'];
 const live=e=>LIVE.includes(e.status);
 function bytes(n){if(n==null)return '';let x=Number(n);for(const u of['B','KiB','MiB','GiB','TiB']){if(x<1024||u==='TiB')return`${x.toFixed(u==='B'?0:1)} ${u}`;x/=1024;}}
@@ -690,7 +709,7 @@ const needsOf=(m,eng)=>(S.scan?.matches[m.id]?.[eng]?.needs)||[];
 const clients=()=>S.state?.clients||{};
 const deviceList=()=>S.state?.preflight.devices||[];
 const engineLabel=id=>S.state?.recipes.engines.find(e=>e.id===id)?.label||id;
-const ENGINE_SHORT={openvino:'OpenVINO',vllm:'vLLM',llamacpp:'llama.cpp',exl3:'EXL3',strata:'Strata'};
+const ENGINE_SHORT={openvino:'OpenVINO',vllm:'vLLM',llamacpp:'llama.cpp',exl3:'EXL3',strata:'Strata',xeserve:'xe-serve'};
 const engineShort=id=>ENGINE_SHORT[id]||engineLabel(id);
 const PROVIDERS={
   qwen:{id:'qwen',label:'Qwen · Alibaba',logo:'qwen.svg',order:1},
@@ -722,11 +741,25 @@ function shortName(m){const name=String(m.name||m.id||'');
   return rest||name;}
 const ENG_ICON={openvino:'eng-ovms.svg',vllm:'eng-vllm.svg',llamacpp:'eng-llamacpp.svg',exl3:'eng-exl3.svg'};
 const engIcon=id=>ENG_ICON[id]||'eng-generic.svg';
-const CLIENTS=[['pi','Pi'],['omp','OMP'],['droid','Droid'],['codex','Codex'],['deepseek','DeepSeek'],['webui','Web UI'],['none','No app (endpoint only)']];
+const CLIENTS=[['pi','Pi'],['omp','OMP'],['droid','Droid'],['codex','Codex'],['deepseek','DeepSeek'],['claude','Claude Code'],['opencode','opencode'],['aider','Aider'],['cline','Cline'],['webui','Web UI'],['none','No app (endpoint only)']];
 const clientLabel=id=>CLIENTS.find(c=>c[0]===id)?.[1]||id;
 const shortQuant=q=>String(q||'').split(' (')[0].split(' — ')[0].trim();
 const gpuCount=r=>r.gpus?.length||(r.tp>1?r.tp:1);
 const validatedCtx=r=>r.ctx_safe||null;
+/* Recipe kinds that run as a process on this PC: the Docker blockers never apply to them. */
+const NATIVE_KINDS=['xestrata','vllm-native','xeserve'];
+/* A recipe that lists a context per card set (ctx_fit, keyed "<count>x<class>" as 2xb70) gets the
+   row for exactly the cards selected: the most they hold, and the context that fits with room to spare. */
+const CARD_MIB={b70:30*1024,b60:20*1024,b50:12*1024};
+const cardClass=d=>d?.b70?'b70':Object.entries(CARD_MIB).find(([,mib])=>(d?.vram_total_mib||0)>=mib)?.[0]||null;
+function fitOf(devices){const classes=devices.map(cardClass);
+  if(!classes.length||classes.some(c=>!c||c!==classes[0]))return null;
+  return`${devices.length}x${classes[0]}`;}
+const prettyFit=k=>k?k.replace(/^(\d+)x([a-z0-9]+)$/,(_,n,c)=>`${n}× ${c.toUpperCase()}`):k;
+const kfmt=v=>v>=1048576&&v%1048576===0?`${v/1048576}M`:v>=1024?`${Math.round(v/1024)}K`:fmt(v);
+/* What the vision encoder costs on the selected cards, from the recipe's own figures. */
+function visionCost(r,devices){const c=r.vision_cost||{};const key=fitOf(devices);
+  return{vram_mib:c.vram_mib,scratch_gib:c.scratch_gib,ctx:key&&c.ctx_cost?.[key]||null,key,note:c.note||''};}
 const defaultGpus=r=>{if(r.gpus?.length)return r.gpus;if(r.tp>1)return[...Array(r.tp).keys()];return S.state?.preflight.default.gpus||[0];};
 
 /* ---------- cards and PCIe links ---------- */
@@ -766,6 +799,10 @@ function cfg(){const g=$('gpu').value;const out={model_id:S.model,engine:S.engin
   slots:Number($('slots').value)||1,mtp:$('mtp').checked,extra:$('extra').value,
   extra_env:$('extra-env').value,harness:$('client').value,no_test:false};
   if(!$('vision-field').hidden&&recipe()?.vision_supported)out.vision=$('vision').checked;
+  if(!$('effort-field').hidden)out.reasoning_effort=$('effort').value;
+  if(!$('loop-field').hidden){out.loop=$('loop').checked;if(out.loop&&$('loop-depth').value)out.loop_depth=Number($('loop-depth').value);}
+  // a recipe with a context per card set takes the launcher's fit for the selected cards
+  if(!S.ctxDirty&&recipe()?.ctx_fit)delete out.ctx;
   return out;}
 function sessionFor(modelId,engine,port){const rows=S.servers.filter(e=>e.model_id===modelId&&e.engine===engine&&e.status!=='stopped');
   return rows.find(e=>e.port===port&&live(e))||rows.find(e=>live(e))||rows[0]||null;}
@@ -899,31 +936,49 @@ function renderSelection(){renderLibrary();const m=model(),r=recipe();
     validatedCtx(r)?`<span class="fact"><b>Validated ctx</b> ${fmt(validatedCtx(r))}</span>`:'',
     `<span class="fact"><b>GPUs</b> ${gpuCount(r)}${r.tp>1?' · tensor parallel':gpuCount(r)>1?' · split by layer':''}</span>`,
     r.download?.quant?`<span class="fact"><b>Quant</b> ${esc(shortQuant(r.download.quant))}</span>`:'',
+    r.tier?`<span class="fact"><b>Tier</b> ${esc(r.tier)}</span>`:'',
+    r.ctx_fit?`<span class="fact" title="The most context each card set holds. A VRAM fit, not a cookbook-validated context."><b>Context</b> ${
+      Object.entries(r.ctx_fit).map(([k,v])=>`${prettyFit(k)} ${kfmt(v)}`).join(' · ')}</span>`:'',
+    r.vision_supported&&r.vision_cost?.vram_mib!=null?`<span class="fact" title="${esc(r.vision_cost.note||'')}"><b>Vision</b> +~${((r.vision_cost.vram_mib+(r.vision_cost.scratch_gib||0)*1024)/1024).toFixed(1)} GiB VRAM${
+      (()=>{const groups=new Map();for(const[k,v]of Object.entries(r.vision_cost.ctx_cost||{})){groups.set(v,[...(groups.get(v)||[]),prettyFit(k)]);}
+        return[...groups.entries()].map(([v,ks])=>` · ${kfmt(v)} less context on ${ks.join(' / ')}`).join('');})()}</span>`:'',
     '<span class="fact" id="runs-fact" hidden></span>'
   ].filter(Boolean).join('');renderRuns();
-  renderContext();renderKv();renderPrefill();renderCache();renderMtp();renderVision();renderGpus();renderClients();renderAvailability();renderCookbook();}
+  renderContext();renderKv();renderPrefill();renderCache();renderMtp();renderVision();renderEffort();renderLoop();renderGpus();renderClients();renderAvailability();renderCookbook();}
 
 function renderContext(){const r=recipe(),mt=match();if(!r)return;
   const now=Number($('context').value);const safe=validatedCtx(r);
   const max=r.ctx_max||Number($('context').max)||262144;
+  // the cards this launch would use: the selected ones, or the recipe's default before any is picked
+  const devices=($('gpu').value?selectedGpus():defaultGpus(r)).map(devAt).filter(Boolean);
+  const fit=r.ctx_fit?fitOf(devices):null;const rawFits=fit?Number(r.ctx_fit[fit])||null:null,rawFitSafe=fit?Number(r.ctx_fit_safe?.[fit])||null:null;
+  const vCost=visionCost(r,devices);const vDeduct=!$('vision-field').hidden&&$('vision').checked&&vCost.ctx?vCost.ctx:0;
+  const fits=rawFits?Math.max(512,rawFits-vDeduct):null,fitSafe=rawFitSafe?Math.max(512,rawFitSafe-vDeduct):null;
   const floor=safe||r.ctx||null;
   /* Balanced: the standard tier nearest the geometric middle of safe..ceiling. */
   const tiers=[8192,16384,32768,65536,98304,131072,196608,262144];
   const mid=floor&&max>floor?Math.sqrt(floor*max):null;
   const balanced=mid?tiers.filter(t=>t>floor&&t<max).reduce((a,b)=>a==null||Math.abs(b-mid)<Math.abs(a-mid)?b:a,null):null;
   const presets=[];const add=(v,label,title)=>{if(v&&!presets.some(p=>p.v===v))presets.push({v,label,title});};
-  add(floor,'Safe',safe?'Checked by the cookbook on a B70':'Recipe default');
-  add(balanced,'Balanced','Roomier context without pushing the recipe ceiling');
+  if(fit){add(fits,'Fits',`The most context ${prettyFit(fit)} holds for this tier (a VRAM fit, not a cookbook-validated context)`);
+    add(fitSafe,'Safe','Fits with room to spare on these cards');}
+  else{add(floor,'Safe',safe?'Checked by the cookbook on a B70':'Recipe default');add(balanced,'Balanced','Roomier context without pushing the recipe ceiling');}
   add(r.ctx_max,'Max','Largest context this recipe allows');
-  const kfmt=v=>v>=1024?`${Math.round(v/1024)}K`:fmt(v);
   const lo=Number($('context').min)||0,hi=Number($('context').max)||Infinity;
   $('ctx-presets').innerHTML=presets.map(p=>{const off=p.v<lo||p.v>hi;
     return `<button type="button" data-ctx="${p.v}" aria-pressed="${p.v===now&&!off}"${off?' disabled':''} title="${esc(off?"Outside this recipe's context range":p.title)}">${esc(p.label)}<b>${esc(kfmt(p.v))}</b></button>`;}).join('');
   const semantic=presets.map(p=>p.v);
   const parts=[];
   if(mt?.ctx_native&&!semantic.includes(mt.ctx_native))parts.push(`Model native ${fmt(mt.ctx_native)}`);
-  if(safe&&now>safe)parts.push(`Above the validated ${fmt(safe)}: not checked on a B70`);
-  if(!semantic.includes(now))parts.push(`Custom ${fmt(now)}`);
+  if(fit){
+    if(!fits)parts.push('No fit listed for these cards: the smallest context this tier lists anywhere is the default');
+    if(fitSafe&&now>fitSafe)parts.push(`Above ${kfmt(fitSafe)}: fits, with less room to spare`);
+    parts.push('A VRAM fit per card set, not a cookbook-validated context');
+    const cost=visionCost(r,devices);
+    if(!$('vision-field').hidden&&$('vision').checked&&cost.ctx)parts.push(`Vision on: about ${kfmt(cost.ctx)} tokens less fit on ${prettyFit(cost.key)}`);}
+  else{
+    if(safe&&now>safe)parts.push(`Above the validated ${fmt(safe)}: not checked on a B70`);}
+  if(!semantic.includes(now))parts.push(`Custom ${kfmt(now)}`);
   $('context-hint').textContent=parts.join(' · ');}
 
 function renderKv(){const r=recipe();
@@ -950,7 +1005,32 @@ function renderVision(){const r=recipe();if(!r)return;
   const key=recipeKey();if(!(key in S.visionDraft))S.visionDraft[key]=Boolean(r.vision);
   $('vision').checked=S.visionDraft[key];
   $('vision-field').hidden=!r.vision_supported;
+  // what the encoder costs, in the recipe's own words (VRAM, and the context it takes from a card set)
+  $('vision-hint').textContent=r.vision_cost?.note||'';
+  $('vision-hint').hidden=!r.vision_cost?.note;
   syncPills('vision-pills');}
+function renderEffort(){const r=recipe();if(!r)return;
+  const options=Array.isArray(r.reasoning_effort_options)?r.reasoning_effort_options:[];
+  $('effort-field').hidden=!options.length;
+  if(!options.length)return;
+  const key=recipeKey();if(!(key in S.effortDraft))S.effortDraft[key]=options.includes(r.reasoning_effort)?r.reasoning_effort:options[0];
+  $('effort').innerHTML=options.map(o=>`<option value="${esc(o)}">${esc(o)}</option>`).join('');
+  $('effort').value=S.effortDraft[key];
+  $('effort-hint').textContent=`The model's own thinking levels. Default: ${r.reasoning_effort||options[0]}. off turns thinking off for the whole server.`;}
+function renderLoop(){const r=recipe();if(!r)return;
+  const spec=r.loop&&typeof r.loop==='object'?r.loop:null;
+  $('loop-field').hidden=!spec;
+  if(!spec)return;
+  const key=recipeKey();if(!(key in S.loopDraft))S.loopDraft[key]={on:false,depth:Number(spec.depth)};
+  const d=S.loopDraft[key];
+  const depths=(Array.isArray(spec.depths)?spec.depths:[]).map(Number).filter(Number.isFinite);
+  $('loop-depth').innerHTML=depths.map(n=>`<option value="${n}">${n} pass${n===1?'':'es'}${n===Number(spec.depth)?' (default)':''}</option>`).join('');
+  if(!depths.includes(d.depth))d.depth=depths[0];
+  $('loop-depth').value=String(d.depth);
+  $('loop').checked=d.on;
+  $('loop-inline').textContent=spec.vram_mib!=null?`· about ${spec.vram_mib} MiB of VRAM${spec.recommended?' · recommended on this tier':''}`:'';
+  $('loop-hint').textContent=spec.note||'';
+  syncPills('loop-pills');}
 /* The visible radiogroup mirrors the hidden control; roving tabindex keeps one
    pill tabbable. */
 function syncPills(boxId){const box=$(boxId);if(!box)return;const ctl=$(box.dataset.pillFor);if(!ctl)return;
@@ -997,6 +1077,7 @@ function renderClients(){const c=clients();const prev=$('client').value;
   $('client').innerHTML=CLIENTS.map(([id,label])=>{
     const st=c[id];let suffix='';
     if(st){if(!st.installed)suffix=id==='webui'?' — not running':' — not installed';
+      else if(st.print_only)suffix=' — the launcher shows its settings';
       else if(!st.openable)suffix=' — no display';}
     return`<option value="${id}">${esc(label)}${suffix}</option>`;}).join('');
   if(prev&&[...$('client').options].some(o=>o.value===prev))$('client').value=prev;
@@ -1089,7 +1170,17 @@ function renderCookbook(){const m=model(),r=recipe(),mt=match();if(!m||!r)return
     ['Speculative draft',r.draft_model?(r.spec_tokens?`${r.spec_tokens} tokens`:'yes'):null],
     ['Reasoning parser',r.reasoning_parser],['Tool parser',r.tool_parser],
     ['Serve config',r.serve_config],['Cache interval multiplier',r.cim_long_ctx],
-    ['Tensor split',r.tensor_split],['Split mode',r.split_mode],['Offloaded tensors',r.offload_tensors]];
+    ['Tensor split',r.tensor_split],['Split mode',r.split_mode],['Offloaded tensors',r.offload_tensors],
+    // what a tier recipe's optional switches cost, in the recipe's own figures
+    ['Tier',r.tier?[r.tier,...(Array.isArray(r.tier_aliases)?r.tier_aliases:[])].join(' · also serves ').replace(' · also serves ',' (also serves ') +
+      (Array.isArray(r.tier_aliases)&&r.tier_aliases.length?')':''):null],
+    ['Context by card set',r.ctx_fit?Object.entries(r.ctx_fit).map(([k,v])=>{const low=r.ctx_fit_safe?.[k];
+      return`${prettyFit(k)} ${kfmt(v)}${low?` (${kfmt(low)} with room to spare)`:''}`;}).join(' · ')+' — a VRAM fit, not a cookbook-validated context':null],
+    ['Thinking effort',Array.isArray(r.reasoning_effort_options)?`${r.reasoning_effort_options.join(' | ')} · default ${r.reasoning_effort}`:null],
+    ['Vision encoder',r.vision_supported?(r.vision_cost?.note||'supported'):null],
+    ['Looped adapter',r.loop&&typeof r.loop==='object'?[r.loop.note||(r.loop.vram_mib!=null?`about ${r.loop.vram_mib} MiB of VRAM`:''),
+      `depths ${(Array.isArray(r.loop.depths)?r.loop.depths:[r.loop.depth]).filter(v=>v!=null).join(' or ')||'engine default'}`,r.loop.search].filter(Boolean).join(' · '):null],
+    ['Block drafter',r.draft?.search]];
   const techPairs=[['Recipe revision',r.recipe_ver||r.ver],['Image',r.image],['Docker socket',r.docker_sock],
     ['Inner port',r.inner_port],['Model path',r.model_path],['Source model',r.source_model],
     ['Search name',r.search_name],['Kind',r.kind],['Dtype',r.dtype],['Quantization config',r.quantization],
@@ -1097,8 +1188,12 @@ function renderCookbook(){const m=model(),r=recipe(),mt=match();if(!m||!r)return
   const spec=pairs=>`<dl class="spec">${pairs.filter(p=>p[1]!=null&&p[1]!=='').map(([k,v])=>
     `<dt>${esc(k)}</dt><dd class="${/path|image|repo|socket|config|flags|Runtime|Source/i.test(k)?'mono':''}">${esc(v)}</dd>`).join('')}</dl>`;
   const tags=(m.tags||[]).map(t=>`<span class="tag">${esc(t.t)}</span>`).join('');
+  // external pages the recipe points at; only https links are made clickable
+  const links=(Array.isArray(m.links)?m.links:[]).filter(l=>l&&typeof l.url==='string'&&l.url.startsWith('https://'));
+  const linkList=links.length?`<h3 style="margin-block-start:16px">Where to get it</h3><ul class="link-list">${
+    links.map(l=>`<li><a href="${esc(l.url)}" target="_blank" rel="noopener">${esc(l.label||l.url)}</a></li>`).join('')}</ul>`:'';
   $('cookbook-body').innerHTML=`
-    <h3>Overview</h3>${spec([['Provider',prov.label],['Purpose',m.blurb],['Architecture',m.arch],['Recommendation',m.recommendation],['Recipe note',r.recipe_note]])}${tags?`<div class="tags">${tags}</div>`:''}
+    <h3>Overview</h3>${spec([['Provider',prov.label],['Purpose',m.blurb],['Architecture',m.arch],['Recommendation',m.recommendation],['Recipe note',r.recipe_note]])}${tags?`<div class="tags">${tags}</div>`:''}${linkList}
     <h3 style="margin-block-start:16px">Requirements</h3>${spec(reqPairs)}
     <h3 style="margin-block-start:16px">Validated configuration</h3>${spec(valPairs)}
     <details class="sub-details"><summary>Benchmarks and limitations</summary>
@@ -1214,6 +1309,8 @@ function renderSession(){const e=currentSession();const box=$('session');
         <div class="kv"><dt>GPUs</dt><dd>${(e.gpus||[]).map(g=>'GPU '+g).join(' + ')}</dd></div>
         <div class="kv"><dt>Context</dt><dd>${fmt(e.ctx)}${e.ctx_source?` <span class="meta">(${esc(e.ctx_source)})</span>`:''}</dd></div>
         ${e.quant?`<div class="kv"><dt>Quantization</dt><dd>${esc(e.quant)}${e.variant?' <span class="meta">(local variant)</span>':''}</dd></div>`:''}
+        ${e.capabilities?.protocols?.length?`<div class="kv"><dt>APIs served</dt><dd>${esc(e.capabilities.protocols.join(', '))}${
+          e.capabilities.version?` <span class="meta">(${esc(e.capabilities.version)})</span>`:''}</dd></div>`:''}
       </div>
       ${e.status==='exited'?'':`<div class="session-actions">
         <button type="button" id="session-test" ${e.status==='running'?'':'disabled'} title="Sends one prompt and checks the answer">Test prompt</button>
@@ -1366,14 +1463,15 @@ function renderAction(){const r=recipe();const button=$('primary');
   if(!r){button.disabled=true;}
   else{const e=currentSession();const dl=S.downloads[`${S.model}-${S.engine}`];
     const selected=$('gpu').value?$('gpu').value.split(',').map(Number):[];
-    const category=S.plan?.native?'native':r.kind==='exl3'?'exl3':'docker';
+    const category=S.plan?.native??NATIVE_KINDS.includes(r.kind)?'native':r.kind==='exl3'?'exl3':'docker';
     const blockers=S.state?.preflight.blockers_by_kind?.[category]||[];
     const mt=match();
     if(e?.status==='starting'){text='Loading model';const exp=e.load_expected_s;const pull=pulling(e);
       const t=elapsed(nowS()-(e.engine_started_at||e.launch_ts||e.started_at||nowS()));
       status=pull?`${pull.mode==='copy'?'Copying':'Pulling'} engine image${pull.pct!=null?` ${pull.pct}%`:''} · ${t} · ${pull.detail||''}`
         :`${e.phase||'Starting'} · ${t}${exp?` of about ${elapsed(exp)}`:''}${e.slow_load?' · slower than usual':''}`;button.disabled=true;}
-    else if(e?.status==='running'){text=$('client').value==='none'?'Copy endpoint':`Open ${clientLabel($('client').value)}`;S.action='open';
+    else if(e?.status==='running'){text=$('client').value==='none'?'Copy endpoint':clients()[$('client').value]?.print_only
+        ?`Show ${clientLabel($('client').value)} settings`:`Open ${clientLabel($('client').value)}`;S.action='open';
       status=`Ready on ${e.endpoint}`;button.disabled=false;}
     else if(dl&&ACTIVE_DL.includes(dl.state)){text='Downloading';button.disabled=true;status=dlLine(dl);}
     else if(r.operator_hold){text='Launch held';status=r.operator_hold;button.disabled=true;}
@@ -1395,14 +1493,19 @@ function renderAction(){const r=recipe();const button=$('primary');
       status=`${gpuWord(held.length||1)} ${held.join(', ')||selected.join(', ')} in use${first.busy_by?` by ${first.busy_by}`:''}. Pick a free card.`;}
     else if(S.plan?.error){text='Launch blocked';status=S.plan.error;button.disabled=true;}
     else{text='Launch recipe';S.action='launch';
-      status=`GPU ${selected.join(' + ')} · ${fmt(S.plan?.ctx ?? Number($('context').value))} ctx · port ${$('port').value}${
+      const cost=!$('vision-field').hidden&&$('vision').checked&&recipe().vision_cost?visionCost(recipe(),selected.map(devAt).filter(Boolean)):null;
+      const on=!$('loop-field').hidden&&$('loop').checked;
+      status=`GPU ${selected.join(' + ')} · ${fmt(S.plan?.ctx ?? Number($('context').value))} ctx${on?' · looped adapter on':''} · port ${$('port').value}${
+        cost?.ctx?` · vision on: about ${kfmt(cost.ctx)} tokens less context on ${prettyFit(cost.key)}`:''}${
         S.plan?.isolation?.where==='host'?' · runs directly on this PC, not in a container':''}`;}}
   button.textContent=S.request?'Working…':text;
   $('launch-status').textContent=status;
   const ready=Boolean(r)&&Boolean(match()?.detected||currentSession());
   $('config-block').hidden=!ready;
   $('primary').hidden=!$('download-confirm').hidden;
-  $('advanced-summary').textContent=r?`· port ${$('port').value} · KV ${$('kv').value||'auto'} · prefix cache ${$('cache').value||'on'}${$('vision-field').hidden?'':` · vision ${$('vision').checked?'on':'off'}`}`:'';
+  $('advanced-summary').textContent=r?`· port ${$('port').value} · KV ${$('kv').value||'auto'} · prefix cache ${$('cache').value||'on'}${
+    $('effort-field').hidden?'':` · effort ${$('effort').value}`}${$('loop-field').hidden||!$('loop').checked?'':' · loop on'}${
+    $('vision-field').hidden?'':` · vision ${$('vision').checked?'on':'off'}`}`:'';
   renderSession();}
 
 function renderRuns(){const el=$('runs-fact'),iso=S.plan?.isolation;if(!el)return;el.hidden=!iso;if(!iso)return;
@@ -1410,9 +1513,12 @@ function renderRuns(){const el=$('runs-fact'),iso=S.plan?.isolation;if(!el)retur
   el.innerHTML=`<b>Runs</b> ${iso.where==='host'?'on this PC · no container':'in a container'}`;}
 async function refreshPlan(){if(!S.model)return;const seq=S.selection;
   try{const plan=await api('/api/build',cfg());if(seq!==S.selection)return;S.plan=plan;
+    /* a fit recipe shows the context the launcher picked for the selected cards until the field is edited */
+    const follows=!S.ctxDirty&&recipe()?.ctx_fit&&plan.ctx&&!plan.error&&Number($('context').value)!==plan.ctx;
+    if(follows)$('context').value=plan.ctx;
     const w=$('plan-warnings');if(w)w.textContent=[...(plan.warnings||[]),plan.error||''].filter(Boolean).join('\n');
     const cc=$('cookbook-cmd');if(cc)cc.textContent=plan.cmd||plan.error||'No command yet.';
-    renderRuns();renderAvailability();renderAction();}
+    if(follows)renderContext();renderRuns();renderAvailability();renderAction();}
   catch(e){if(seq===S.selection)error('action-error',e.message);}}
 async function refreshScan(){S.scan=await api('/api/scan');S.sig.library='';renderLibrary();renderHardware();renderAction();}
 async function poll(){if(S.polled)return;S.polled=true;
@@ -1794,7 +1900,9 @@ function showSetup(){const m=model();if(!m)return;const needs=needsOf(m,S.engine
   const settingsKeys=needs.filter(n=>n.setting!=='model_path');
   const wantsPath=needs.some(n=>n.setting==='model_path');
   const override={};
-  settingsKeys.forEach(n=>{override[n.setting]=`/home/you/${n.setting.includes('xestrata')?'xestrata':'Strata'}`});
+  // a path to edit for each setting: the native engines' programs, a checkout for the rest
+  const SAMPLE={xeserve_bin:'/.local/bin/xe-serve',xeserve_vision:'/models/vision-encoder'};
+  settingsKeys.forEach(n=>{override[n.setting]=`/home/you${SAMPLE[n.setting]||`/${n.setting.includes('xestrata')?'xestrata':'Strata'}`}`});
   if(wantsPath){const inner={};inner[S.engine]={model_path:'/data/models/'+m.id};override.recipe_overrides={[m.id]:inner};}
   const snippet=JSON.stringify(override,null,2);
   openDialog('Setup needed',`<p class="hint">This recipe needs a setting this machine has not provided. Paste this into
@@ -1847,6 +1955,13 @@ async function askForMissingImage(){const ask=S.pullAsk;if(!ask)return;
   catch(err){error('action-error',err.message);}}
 
 /* ---------- primary action flow ---------- */
+/* An agent the launcher cannot open (a VS Code extension) reads its server settings from its own
+   panel: show exactly what to enter there, with the reason it is not opened. */
+function showClientSettings(result){const label=clientLabel(result.client||$('client').value);
+  openDialog(`${label} settings`,`<p class="hint">${esc(result.note||`${label} takes its model settings in its own panel. Enter these there.`)}</p>
+    <pre id="client-settings" tabindex="0" aria-label="${esc(label)} settings">${esc(result.line||'')}</pre>
+    <button id="copy-client-settings" type="button">Copy settings</button>`);
+  $('copy-client-settings').onclick=()=>copy(result.line||'').catch(e=>error('dialog-error',e.message));}
 async function primaryAction(){if(S.request)return;error('action-error','');
   try{S.request=true;renderAction();
     if(S.action==='launch'){
@@ -1885,14 +2000,19 @@ async function primaryAction(){if(S.request)return;error('action-error','');
     else if(S.action==='open'){const e=currentSession();if(!e)return;
       if($('client').value==='none'){await copy(e.endpoint);return;}
       try{const result=await api('/api/harness',{id:e.id,harness:$('client').value});
-        delete S.openFail[e.id];toast(result.opened?`Opened ${clientLabel(result.client)}`:'Endpoint copied');await poll();}
+        delete S.openFail[e.id];
+        if(result.printed){showClientSettings(result);await poll();return;}
+        toast(result.opened?`Opened ${clientLabel(result.client)}`:'Endpoint copied');await poll();}
       catch(openError){S.openFail[e.id]=openError.message;await poll();
         error('action-error',`The server is ready on ${e.endpoint}, but opening ${clientLabel($('client').value)} failed: ${openError.message}`);}}
     else if(S.action==='needs'){showSetup();}
-    else if(S.action==='setup'){const info=blockerInfo(S.plan?.native?'native':recipe()?.kind==='exl3'?'exl3':'docker');
+    else if(S.action==='setup'){const category=S.plan?.native??NATIVE_KINDS.includes(recipe()?.kind)?'native':recipe()?.kind==='exl3'?'exl3':'docker';
+      const info=blockerInfo(category);
+      // the checks that apply to this engine: a native engine has no container runtime to ask
+      const checks=category==='native'?'ls -l /dev/dri':`docker info\nls -l /dev/dri`;
       openDialog('Check launch setup',`${info.length?info.map(f=>failureHtml(f,'')).join('<hr>'):`<p>${esc($('launch-status').textContent)}</p>`}
       <p class="hint">The launcher does not change GPU drivers, access groups or power settings.</p>
-      <pre>docker info\nls -l /dev/dri</pre>
+      <pre>${esc(checks)}</pre>
       <a href="https://github.com/SergiioB/b70-launcher#requirements" target="_blank" rel="noopener">Read setup requirements</a>`);}
     else if(S.action==='browse'){showFolders();}}
   catch(e){showFailure('action-error',e);}
@@ -1931,7 +2051,7 @@ document.addEventListener('click',async e=>{
   const ss=e.target.closest('[data-switch-session]');if(ss){
     const entry=S.servers.find(x=>x.id===ss.dataset.switchSession);
     if(entry){choose(entry.model_id,entry.engine);$('port').value=entry.port;}return;}
-  const cx=e.target.closest('[data-ctx]');if(cx){$('context').value=cx.dataset.ctx;onConfigChange();return;}
+  const cx=e.target.closest('[data-ctx]');if(cx){$('context').value=cx.dataset.ctx;if(recipe()?.ctx_fit)S.ctxDirty=true;onConfigChange();return;}
   const ub=e.target.closest('[data-update]');if(ub){const act=ub.dataset.update;
     if(act==='dialog'){showUpdate();return;}
     ub.disabled=true;S.updateError='';
@@ -1995,8 +2115,11 @@ $('confirm-download').onclick=async()=>{if(!S.downloadPlan?.enough)return;$('con
     $('download-confirm').hidden=true;S.downloadPlan=null;await poll();toast('Download started. Speed and time left show below the button.');}
   catch(e){$('confirm-download').disabled=false;error('action-error',e.message);}};
 function onConfigChange(){S.selection++;S.gpuDraft[recipeKey()]=$('gpu').value;renderContext();renderAvailability();renderAction();refreshPlan();}
-for(const id of['port','kv','prefill','cache','slots','mtp','vision','extra','extra-env'])$(id).addEventListener('change',()=>{renderAction();refreshPlan();});
-$('vision').addEventListener('change',()=>{S.visionDraft[recipeKey()]=$('vision').checked;});
+for(const id of['port','kv','prefill','cache','slots','mtp','vision','effort','loop','loop-depth','extra','extra-env'])$(id).addEventListener('change',()=>{renderAction();refreshPlan();});
+$('vision').addEventListener('change',()=>{S.visionDraft[recipeKey()]=$('vision').checked;renderContext();});
+$('effort').addEventListener('change',()=>{S.effortDraft[recipeKey()]=$('effort').value;});
+$('loop').addEventListener('change',()=>{S.loopDraft[recipeKey()]={...S.loopDraft[recipeKey()],on:$('loop').checked};});
+$('loop-depth').addEventListener('change',()=>{S.loopDraft[recipeKey()]={...S.loopDraft[recipeKey()],depth:Number($('loop-depth').value)};});
 $('context').addEventListener('input',()=>{S.ctxDirty=true;renderContext();});
 $('context').addEventListener('change',()=>{S.ctxDirty=true;renderContext();renderAction();refreshPlan();});
 $('gpu').addEventListener('change',()=>onConfigChange());

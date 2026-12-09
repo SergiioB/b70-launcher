@@ -47,6 +47,13 @@
       "tag": "Strata",
       "tagline": "Expert-parallel MoE server \u00b7 your own build",
       "note": "Runs Strata's server and SYCL engine from your own Strata checkout in your locally built strata-sycl-dev image. The launcher does not build or ship Strata."
+    },
+    {
+      "id": "xeserve",
+      "label": "xe-serve (native)",
+      "tag": "xe-serve",
+      "tagline": "One binary \u00b7 no Python \u00b7 no Docker",
+      "note": "Runs the xe-serve binary on this PC: XeBit checkpoints for Intel Arc Xe2 cards, up to 1M context on two B70s. No container and no Docker."
     }
   ],
   "models": [
@@ -1593,6 +1600,595 @@
       }
     },
     {
+      "id": "qwen4-35a3-xebit4-3",
+      "name": "Qwen4-35B-A3B Compact",
+      "family": "Qwen4-35B-A3B",
+      "arch": "MoE 35B (3B active) \u00b7 40 layers GDN + QSA \u00b7 xe-serve XeBit",
+      "brand": "qwen",
+      "blurb": "Compact (4.29 bpw, 16.24 GiB GPU VRAM): 3-bit routed gate_up + 4-bit down_proj + INT8 dense/shared. Best fit for 1x B60 (224K, 256K --no-mtp), 2x B580 (128K --no-mtp), or max single-card context on B65/B70 (448K).",
+      "badge": "XE-SERVE \u00b7 COMPACT \u00b7 1x B60 / 2x B580 / 1x B65-B70",
+      "tags": [
+        {
+          "t": "1x B60 (224K)",
+          "c": "green"
+        },
+        {
+          "t": "2x B580 (128K)",
+          "c": "cyan"
+        },
+        {
+          "t": "1x B65/B70 (448K)",
+          "c": "violet"
+        }
+      ],
+      "subtitle": "XeBit4.3 \u00b7 Compact \u00b7 16.24 GiB VRAM \u00b7 xe-serve",
+      "chips": [
+        "LLM",
+        "MoE",
+        "Reasoning",
+        "Vision",
+        "~16.2 GiB VRAM",
+        "xe-serve",
+        "1x B60/B65/B70",
+        "2x B580/B50/B60/B70"
+      ],
+      "recommended_engine": "xeserve",
+      "recommendation": "Pick Compact for 1x Arc Pro B60 (24 GB, 224K verified via --vram-cap 23.0; 256K with --no-mtp), 2x Arc B580 (128K with --no-mtp), or 1x B65/B70 when you want maximum 448K context headroom. Note: 1x B50 (16 GB) users can use the experimental SergiioB/Qwen4-35B-A3B-XeBit3 checkpoint with --no-mtp (~24K BF16 KV).",
+      "links": [
+        {
+          "label": "Hugging Face collection: all 4 Qwen4-35B-A3B tiers, shared PLE table, and DFlash-2 drafter",
+          "url": "https://huggingface.co/collections/SergiioB/xe-serve-qwen4-35b-a3b-intel-arc-battlemage-6b13db5dbb20ee56eb44363f"
+        },
+        {
+          "label": "Shared PLE n-gram table (mandatory, download once): ngram_int8_row128.bin (19.4 GiB) or half-size ngram_lm4_row128.bin (9.54 GiB)",
+          "url": "https://huggingface.co/SergiioB/Qwen4-35B-A3B-PLE"
+        },
+        {
+          "label": "DFlash-2 block drafter: downloaded with the checkpoint; serve with --dflash",
+          "url": "https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2"
+        },
+        {
+          "label": "Experimental Looped adapter (opt-in, third party): --loop --loop-depth 2|3 (no consistent quality gain measured; opt-in)",
+          "url": "https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B"
+        }
+      ],
+      "recipes": {
+        "xeserve": {
+          "kind": "xeserve",
+          "why": "Compact 16.2 GiB VRAM: 224K on 1x B60, 128K on 2x B580, 448K on 1x B65/B70",
+          "tier": "XeBit4.3",
+          "tier_aliases": [],
+          "served_model_name": "qwen4-35b-a3b-xebit4.3",
+          "rung": "Compact",
+          "size_gib": 17.5,
+          "vram_gib": 16.24,
+          "ctx": 458752,
+          "ctx_max": 1048576,
+          "ctx_fit": {
+            "1xb60": 229376,
+            "1xb70": 458752,
+            "2xb580": 131072,
+            "2xb50": 327680,
+            "2xb60": 983040,
+            "2xb70": 1048576
+          },
+          "ctx_note": "Verified via B70 silicon & --vram-cap: 1x B60 224K (256K --no-mtp) \u00b7 1x B65/B70 448K \u00b7 2x B580 128K (--no-mtp) \u00b7 2x B50 320K \u00b7 2x B60 960K \u00b7 2x B65/B70 1M. On a display card the launcher lowers the default.",
+          "reasoning_effort": "high",
+          "reasoning_effort_supported": true,
+          "reasoning_effort_options": [
+            "off",
+            "low",
+            "high",
+            "xhigh"
+          ],
+          "spec": {
+            "method": "mtp",
+            "k": 1
+          },
+          "max_concurrent": 1,
+          "vision_supported": true,
+          "vision": false,
+          "vision_cost": {
+            "vram_mib": 851.8,
+            "scratch_gib": 0.15,
+            "ctx_cost": {
+              "1xb60": 45056,
+              "1xb70": 45056
+            },
+            "note": "the bundled 27-layer BF16 vision encoder (qwen4_vision.safetensors) adds ~1.0 GiB of VRAM (851.8 MiB weights + ~0.15 GiB scratch), costing ~44K tokens of KV on a single card and 0 tokens at 1M on 2x B65/B70."
+          },
+          "loop": {
+            "depths": [
+              2,
+              3
+            ],
+            "depth": 3,
+            "search": "Looped-Qwen4-35B-A3B",
+            "repo": "sliderforthewin/Looped-Qwen4-35B-A3B",
+            "recommended": false,
+            "note": "Experimental third-party Looped-Qwen4 add-on: runs layers 12-27 2-3x/token (~0.2 GiB + 16.5 KiB/tok VRAM and ~half decode speed at T=3). Install via `xe-serve addon install loop`.",
+            "kv_bytes_per_token": {
+              "2": 8448,
+              "3": 16896
+            },
+            "fixed_mib": {
+              "2": 309,
+              "3": 338
+            },
+            "revision": "7b08957d6bf36562a825e3c248285c37f6c361b6",
+            "license": "MIT"
+          },
+          "draft": {
+            "search": "Qwen4-35B-A3B-Dflash2",
+            "download": {
+              "kind": "snapshot",
+              "repo": "RadixArk/Qwen4-35B-A3B-Dflash2",
+              "quant": "DFlash-2 block drafter (BF16, 0.74 GiB): serve with --dflash"
+            }
+          },
+          "fixed_flags": [
+            "--prefill-chunk",
+            "2048"
+          ],
+          "power": 230,
+          "recipe_ver": "2026-12-05",
+          "download": {
+            "kind": "snapshot",
+            "repo": "SergiioB/Qwen4-35B-A3B-XeBit4.3",
+            "exact": [
+              "Qwen4-35B-A3B-XeBit4.3"
+            ],
+            "quant_method": "hf_int4_g16",
+            "quant": "XeBit4.3 (17.5 GiB disk / 16.24 GiB GPU VRAM + shared PLE table)",
+            "note": "Ships quantized decoder weights + bundled qwen4_vision.safetensors (851.8 MiB). Also download the shared PLE table once from SergiioB/Qwen4-35B-A3B-PLE."
+          },
+          "ctx_fit_safe": {
+            "1xb60": 196608,
+            "1xb70": 393216
+          }
+        }
+      }
+    },
+    {
+      "id": "qwen4-35a3-xebit4-9",
+      "name": "Qwen4-35B-A3B Standard",
+      "family": "Qwen4-35B-A3B",
+      "arch": "MoE 35B (3B active) \u00b7 40 layers GDN + QSA \u00b7 xe-serve XeBit",
+      "brand": "qwen",
+      "blurb": "Standard (4.91 bpw, 18.74 GiB GPU VRAM): INT8 dense/shared + 4-bit routed MoE. Recommended default for 1x B65/B70 (384K text / 336K Vision), 1x B60 (112K, 144K --no-mtp), 2x B50 (256K), and 2x B65/B70 (1M).",
+      "badge": "XE-SERVE \u00b7 STANDARD \u00b7 RECOMMENDED \u00b7 1x B65/B70",
+      "tags": [
+        {
+          "t": "Recommended",
+          "c": "green"
+        },
+        {
+          "t": "1x B65/B70 (384K)",
+          "c": "cyan"
+        },
+        {
+          "t": "2x B50/B60/B70",
+          "c": "violet"
+        }
+      ],
+      "subtitle": "XeBit4.9 \u00b7 Standard \u00b7 18.74 GiB VRAM \u00b7 xe-serve",
+      "chips": [
+        "LLM",
+        "MoE",
+        "Reasoning",
+        "Vision",
+        "~18.7 GiB VRAM",
+        "xe-serve",
+        "1x B60/B65/B70",
+        "2x B580/B50/B60/B70"
+      ],
+      "recommended_engine": "xeserve",
+      "recommendation": "Recommended default for 1x Arc Pro B65 / B70 (384K verified, 336K with Vision), 1x B60 (112K verified via --vram-cap 23.0; 128K headless / 144K with --no-mtp), 2x B50 (256K verified via --vram-cap 15.0), and 2x B65/B70 (1M). Upgrades all dense attention, GDN, and shared-expert projections to W8A16 INT8.",
+      "links": [
+        {
+          "label": "Hugging Face collection: all 4 Qwen4-35B-A3B tiers, shared PLE table, and DFlash-2 drafter",
+          "url": "https://huggingface.co/collections/SergiioB/xe-serve-qwen4-35b-a3b-intel-arc-battlemage-6b13db5dbb20ee56eb44363f"
+        },
+        {
+          "label": "Shared PLE n-gram table (mandatory, download once): ngram_int8_row128.bin (19.4 GiB) or half-size ngram_lm4_row128.bin (9.54 GiB)",
+          "url": "https://huggingface.co/SergiioB/Qwen4-35B-A3B-PLE"
+        },
+        {
+          "label": "DFlash-2 block drafter: downloaded with the checkpoint; serve with --dflash",
+          "url": "https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2"
+        },
+        {
+          "label": "Experimental Looped adapter (opt-in, third party): --loop --loop-depth 2|3 (no consistent quality gain measured; opt-in)",
+          "url": "https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B"
+        }
+      ],
+      "recipes": {
+        "xeserve": {
+          "kind": "xeserve",
+          "why": "Recommended default: INT8 dense + 4-bit MoE, 384K on 1x B65/B70",
+          "tier": "XeBit4.9",
+          "tier_aliases": [
+            "XeBit4"
+          ],
+          "served_model_name": "qwen4-35b-a3b-xebit4.9",
+          "rung": "Standard",
+          "size_gib": 20.0,
+          "vram_gib": 18.74,
+          "ctx": 393216,
+          "ctx_max": 1048576,
+          "ctx_fit": {
+            "1xb60": 114688,
+            "1xb70": 393216,
+            "2xb50": 262144,
+            "2xb60": 983040,
+            "2xb70": 1048576
+          },
+          "ctx_note": "Verified via B70 silicon & --vram-cap: 1x B60 112K (23.0G cap; 128K headless 23.5G / 144K --no-mtp) \u00b7 1x B65/B70 384K (336K w/ Vision) \u00b7 2x B50 256K \u00b7 2x B60 960K \u00b7 2x B65/B70 1M.",
+          "reasoning_effort": "high",
+          "reasoning_effort_supported": true,
+          "reasoning_effort_options": [
+            "off",
+            "low",
+            "high",
+            "xhigh"
+          ],
+          "spec": {
+            "method": "mtp",
+            "k": 1
+          },
+          "max_concurrent": 1,
+          "vision_supported": true,
+          "vision": false,
+          "vision_cost": {
+            "vram_mib": 851.8,
+            "scratch_gib": 0.15,
+            "ctx_cost": {
+              "1xb60": 45056,
+              "1xb70": 45056
+            },
+            "note": "the bundled 27-layer BF16 vision encoder (qwen4_vision.safetensors) adds ~1.0 GiB of VRAM (851.8 MiB weights + ~0.15 GiB scratch), costing ~44K tokens of KV on a single card and 0 tokens at 1M on 2x B65/B70."
+          },
+          "loop": {
+            "depths": [
+              2,
+              3
+            ],
+            "depth": 3,
+            "search": "Looped-Qwen4-35B-A3B",
+            "repo": "sliderforthewin/Looped-Qwen4-35B-A3B",
+            "recommended": false,
+            "note": "Experimental third-party Looped-Qwen4 add-on: runs layers 12-27 2-3x/token (~0.2 GiB + 16.5 KiB/tok VRAM and ~half decode speed at T=3). Install via `xe-serve addon install loop`.",
+            "kv_bytes_per_token": {
+              "2": 8448,
+              "3": 16896
+            },
+            "fixed_mib": {
+              "2": 309,
+              "3": 338
+            },
+            "revision": "7b08957d6bf36562a825e3c248285c37f6c361b6",
+            "license": "MIT"
+          },
+          "draft": {
+            "search": "Qwen4-35B-A3B-Dflash2",
+            "download": {
+              "kind": "snapshot",
+              "repo": "RadixArk/Qwen4-35B-A3B-Dflash2",
+              "quant": "DFlash-2 block drafter (BF16, 0.74 GiB): serve with --dflash"
+            }
+          },
+          "fixed_flags": [
+            "--prefill-chunk",
+            "2048"
+          ],
+          "power": 230,
+          "recipe_ver": "2026-12-09",
+          "download": {
+            "kind": "snapshot",
+            "repo": "SergiioB/Qwen4-35B-A3B-XeBit4.9",
+            "exact": [
+              "Qwen4-35B-A3B-XeBit4.9",
+              "Qwen4-35B-A3B-XeBit4"
+            ],
+            "quant_method": "hf_int4_g16",
+            "quant": "XeBit4.9 (20.0 GiB disk / 18.74 GiB GPU VRAM + shared PLE table)",
+            "note": "Ships quantized decoder weights + bundled qwen4_vision.safetensors (851.8 MiB). Also download the shared PLE table once from SergiioB/Qwen4-35B-A3B-PLE."
+          },
+          "ctx_fit_safe": {
+            "1xb60": 98304,
+            "1xb70": 327680
+          },
+          "recipe_recommended": true,
+          "perf": "1\u00d7 Arc Pro B70, XeBit4.9, measured on xe-serve v0.10.0 (CHANGELOG receipts, ndiff = 0 vs serial): 11,850.5 tok/s prefill @ 8K, 10,782.7 @ 32K, 8,789.3 @ 128K (int8 KV); 125.1 tok/s serial decode @ 8K, 122.5 @ 32K; 185.8 tok/s with the 1207 MTP head at k=3; 403.7\u2013414.8 tok/s with DFlash-2 k=7 (serve with --dflash). 2\u00d7 B70 (--tp 2), xe-serve v0.11.0: 13,109.5 tok/s prefill @ 8,820 tokens. The launcher's default MTP k=1 launch was not re-measured; other tiers and cards are not claimed here.",
+          "recipe_note": "Speeds on this recipe now cite the xe-serve v0.10.0 and v0.11.0 receipts. xe-serve v0.11.1 is the current release: update the binary with git pull --ff-only && ./install.sh --install-bin."
+        }
+      }
+    },
+    {
+      "id": "qwen4-35a3-xebit6-1",
+      "name": "Qwen4-35B-A3B Ultra",
+      "family": "Qwen4-35B-A3B",
+      "arch": "MoE 35B (3B active) \u00b7 40 layers GDN + QSA \u00b7 xe-serve XeBit",
+      "brand": "qwen",
+      "blurb": "Ultra (6.11 bpw, 23.66 GiB GPU VRAM): upgrades all 40 layers' routed MoE down_proj to INT8. Highest precision that fits 1x B65/B70 (192K default / 224K max) and the highest tier that fits full 1M+Vision on 2x B65/B70.",
+      "badge": "XE-SERVE \u00b7 ULTRA \u00b7 1M+VISION ON 2x B65/B70",
+      "tags": [
+        {
+          "t": "1x B65/B70 (192K)",
+          "c": "green"
+        },
+        {
+          "t": "2x B65/B70 (1M+Vis)",
+          "c": "violet"
+        }
+      ],
+      "subtitle": "XeBit6.1 \u00b7 Ultra \u00b7 23.66 GiB VRAM \u00b7 xe-serve",
+      "chips": [
+        "LLM",
+        "MoE",
+        "Reasoning",
+        "Vision",
+        "~23.7 GiB VRAM",
+        "xe-serve",
+        "1x B60/B65/B70",
+        "2x B580/B50/B60/B70"
+      ],
+      "recommended_engine": "xeserve",
+      "recommendation": "Pick Ultra when you want maximum single-card precision on 1x B65/B70 (192K default, 160K display-safe) or the highest precision tier that still fits the full native 1M context + Vision on 2x B65/B70.",
+      "links": [
+        {
+          "label": "Hugging Face collection: all 4 Qwen4-35B-A3B tiers, shared PLE table, and DFlash-2 drafter",
+          "url": "https://huggingface.co/collections/SergiioB/xe-serve-qwen4-35b-a3b-intel-arc-battlemage-6b13db5dbb20ee56eb44363f"
+        },
+        {
+          "label": "Shared PLE n-gram table (mandatory, download once): ngram_int8_row128.bin (19.4 GiB) or half-size ngram_lm4_row128.bin (9.54 GiB)",
+          "url": "https://huggingface.co/SergiioB/Qwen4-35B-A3B-PLE"
+        },
+        {
+          "label": "DFlash-2 block drafter: downloaded with the checkpoint; serve with --dflash",
+          "url": "https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2"
+        },
+        {
+          "label": "Experimental Looped adapter (opt-in, third party): --loop --loop-depth 2|3 (no consistent quality gain measured; opt-in)",
+          "url": "https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B"
+        }
+      ],
+      "recipes": {
+        "xeserve": {
+          "kind": "xeserve",
+          "why": "High precision on 1x B65/B70 (192K) and 1M + Vision on 2x B65/B70",
+          "tier": "XeBit6.1",
+          "tier_aliases": [],
+          "served_model_name": "qwen4-35b-a3b-xebit6.1",
+          "rung": "Ultra",
+          "size_gib": 24.9,
+          "vram_gib": 23.66,
+          "ctx": 196608,
+          "ctx_max": 1048576,
+          "ctx_fit": {
+            "1xb70": 196608,
+            "2xb60": 786432,
+            "2xb70": 1048576
+          },
+          "ctx_note": "Verified on B70 silicon: 1x B65/B70 192K default (160K display-safe, 224K max) \u00b7 2x B60 768K \u00b7 2x B65/B70 1M + Vision.",
+          "reasoning_effort": "high",
+          "reasoning_effort_supported": true,
+          "reasoning_effort_options": [
+            "off",
+            "low",
+            "high",
+            "xhigh"
+          ],
+          "spec": {
+            "method": "mtp",
+            "k": 1
+          },
+          "max_concurrent": 1,
+          "vision_supported": true,
+          "vision": false,
+          "vision_cost": {
+            "vram_mib": 851.8,
+            "scratch_gib": 0.15,
+            "ctx_cost": {
+              "1xb70": 45056
+            },
+            "note": "the bundled 27-layer BF16 vision encoder (qwen4_vision.safetensors) adds ~1.0 GiB of VRAM (851.8 MiB weights + ~0.15 GiB scratch), costing ~44K tokens of KV on a single card and 0 tokens at 1M on 2x B65/B70."
+          },
+          "loop": {
+            "depths": [
+              2,
+              3
+            ],
+            "depth": 3,
+            "search": "Looped-Qwen4-35B-A3B",
+            "repo": "sliderforthewin/Looped-Qwen4-35B-A3B",
+            "recommended": false,
+            "note": "Experimental third-party Looped-Qwen4 add-on: runs layers 12-27 2-3x/token (~0.2 GiB + 16.5 KiB/tok VRAM and ~half decode speed at T=3). Install via `xe-serve addon install loop`.",
+            "kv_bytes_per_token": {
+              "2": 8448,
+              "3": 16896
+            },
+            "fixed_mib": {
+              "2": 309,
+              "3": 338
+            },
+            "revision": "7b08957d6bf36562a825e3c248285c37f6c361b6",
+            "license": "MIT"
+          },
+          "draft": {
+            "search": "Qwen4-35B-A3B-Dflash2",
+            "download": {
+              "kind": "snapshot",
+              "repo": "RadixArk/Qwen4-35B-A3B-Dflash2",
+              "quant": "DFlash-2 block drafter (BF16, 0.74 GiB): serve with --dflash"
+            }
+          },
+          "fixed_flags": [
+            "--prefill-chunk",
+            "2048"
+          ],
+          "power": 230,
+          "recipe_ver": "2026-12-05",
+          "download": {
+            "kind": "snapshot",
+            "repo": "SergiioB/Qwen4-35B-A3B-XeBit6.1",
+            "exact": [
+              "Qwen4-35B-A3B-XeBit6.1"
+            ],
+            "quant_method": "hf_int4_g16",
+            "quant": "XeBit6.1 (24.9 GiB disk / 23.66 GiB GPU VRAM + shared PLE table)",
+            "note": "Ships quantized decoder weights + bundled qwen4_vision.safetensors (851.8 MiB). Also download the shared PLE table once from SergiioB/Qwen4-35B-A3B-PLE."
+          },
+          "ctx_fit_safe": {
+            "1xb70": 163840
+          }
+        }
+      }
+    },
+    {
+      "id": "qwen4-35a3-xebit8-6",
+      "name": "Qwen4-35B-A3B Max",
+      "family": "Qwen4-35B-A3B",
+      "arch": "MoE 35B (3B active) \u00b7 40 layers GDN + QSA \u00b7 xe-serve XeBit",
+      "brand": "qwen",
+      "blurb": "Max (8.56 bpw, ~33.1 GiB GPU VRAM): every linear and every routed MoE expert in W8A16 INT8. Requires 2x B60 (256K) or 2x B65/B70 TP=2 (896K verified; pick Ultra XeBit6.1 for full 1M).",
+      "badge": "XE-SERVE \u00b7 MAX \u00b7 ALL-INT8 \u00b7 2x B65/B70 (896K)",
+      "tags": [
+        {
+          "t": "2x B65/B70 Only",
+          "c": "cyan"
+        },
+        {
+          "t": "All-INT8 (896K)",
+          "c": "violet"
+        }
+      ],
+      "subtitle": "XeBit8.6 \u00b7 Max \u00b7 33.10 GiB VRAM \u00b7 xe-serve",
+      "chips": [
+        "LLM",
+        "MoE",
+        "Reasoning",
+        "Vision",
+        "~33.1 GiB VRAM",
+        "xe-serve",
+        "2x B65/B70",
+        "tensor parallel"
+      ],
+      "recommended_engine": "xeserve",
+      "recommendation": "Pick Max on 2x Arc Pro B65/B70 for near-lossless all-INT8 weights across all 256 experts (up to 896K verified; does not fit 1M on 2x 32 GB \u2014 pick Ultra XeBit6.1 for 1M). Does not fit a single 32 GB card.",
+      "links": [
+        {
+          "label": "Hugging Face collection: all 4 Qwen4-35B-A3B tiers, shared PLE table, and DFlash-2 drafter",
+          "url": "https://huggingface.co/collections/SergiioB/xe-serve-qwen4-35b-a3b-intel-arc-battlemage-6b13db5dbb20ee56eb44363f"
+        },
+        {
+          "label": "Shared PLE n-gram table (mandatory, download once): ngram_int8_row128.bin (19.4 GiB) or half-size ngram_lm4_row128.bin (9.54 GiB)",
+          "url": "https://huggingface.co/SergiioB/Qwen4-35B-A3B-PLE"
+        },
+        {
+          "label": "DFlash-2 block drafter: downloaded with the checkpoint; serve with --dflash",
+          "url": "https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2"
+        },
+        {
+          "label": "Experimental Looped adapter (opt-in, third party): --loop --loop-depth 2|3 (no consistent quality gain measured; opt-in)",
+          "url": "https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B"
+        }
+      ],
+      "recipes": {
+        "xeserve": {
+          "kind": "xeserve",
+          "why": "Near-lossless all-INT8 across all 256 experts (2x B65/B70 up to 896K)",
+          "tier": "XeBit8.6",
+          "tier_aliases": [],
+          "served_model_name": "qwen4-35b-a3b-xebit8.6",
+          "rung": "Max",
+          "size_gib": 34.9,
+          "vram_gib": 33.1,
+          "ctx": 917504,
+          "ctx_max": 1048576,
+          "ctx_fit": {
+            "2xb60": 262144,
+            "2xb70": 917504
+          },
+          "ctx_note": "Verified on 2x B70 TP=2: 2x B65/B70 896K (768K safe; pick Ultra XeBit6.1 for 1M) \u00b7 2x B60 256K. Requires 2 GPUs.",
+          "reasoning_effort": "high",
+          "reasoning_effort_supported": true,
+          "reasoning_effort_options": [
+            "off",
+            "low",
+            "high",
+            "xhigh"
+          ],
+          "spec": {
+            "method": "mtp",
+            "k": 1
+          },
+          "max_concurrent": 1,
+          "vision_supported": true,
+          "vision": false,
+          "vision_cost": {
+            "vram_mib": 851.8,
+            "scratch_gib": 0.15,
+            "ctx_cost": {},
+            "note": "the bundled 27-layer BF16 vision encoder (qwen4_vision.safetensors) adds ~1.0 GiB of VRAM (851.8 MiB weights + ~0.15 GiB scratch), costing ~44K tokens of KV on a single card and 0 tokens at 1M on 2x B65/B70."
+          },
+          "loop": {
+            "depths": [
+              2,
+              3
+            ],
+            "depth": 3,
+            "search": "Looped-Qwen4-35B-A3B",
+            "repo": "sliderforthewin/Looped-Qwen4-35B-A3B",
+            "recommended": false,
+            "note": "Experimental third-party Looped-Qwen4 add-on: runs layers 12-27 2-3x/token (~0.2 GiB + 16.5 KiB/tok VRAM and ~half decode speed at T=3). Install via `xe-serve addon install loop`.",
+            "kv_bytes_per_token": {
+              "2": 8448,
+              "3": 16896
+            },
+            "fixed_mib": {
+              "2": 309,
+              "3": 338
+            },
+            "revision": "7b08957d6bf36562a825e3c248285c37f6c361b6",
+            "license": "MIT"
+          },
+          "draft": {
+            "search": "Qwen4-35B-A3B-Dflash2",
+            "download": {
+              "kind": "snapshot",
+              "repo": "RadixArk/Qwen4-35B-A3B-Dflash2",
+              "quant": "DFlash-2 block drafter (BF16, 0.74 GiB): serve with --dflash"
+            }
+          },
+          "fixed_flags": [
+            "--prefill-chunk",
+            "2048"
+          ],
+          "power": 230,
+          "recipe_ver": "2026-12-05",
+          "download": {
+            "kind": "snapshot",
+            "repo": "SergiioB/Qwen4-35B-A3B-XeBit8.6",
+            "exact": [
+              "Qwen4-35B-A3B-XeBit8.6"
+            ],
+            "quant_method": "hf_int4_g16",
+            "quant": "XeBit8.6 (34.9 GiB disk / 33.10 GiB GPU VRAM + shared PLE table)",
+            "note": "Ships quantized decoder weights + bundled qwen4_vision.safetensors (851.8 MiB). Also download the shared PLE table once from SergiioB/Qwen4-35B-A3B-PLE."
+          },
+          "ctx_fit_safe": {
+            "2xb70": 786432
+          },
+          "tp": 2,
+          "gpus": [
+            0,
+            1
+          ]
+        }
+      }
+    },
+    {
       "id": "inkling2-mini",
       "name": "Inkling 2 Mini",
       "family": "Inkling 2 Mini",
@@ -1648,7 +2244,7 @@
           "swa_mbt_profiles": true,
           "power": 230,
           "prefix_caching": false,
-          "prefix_caching_note": "Off by default: the stock vLLM XPU prefix-cache path is unverified on this stack. --cache on auto-arms INK2_RING_PREFIX_CACHE=1 — the verified exact-tail single-slot ring cache (cookbook v1.22.0) — when the patched venv is detected at 1 slot; unpatched or multi-slot stays off with a warning.",
+          "prefix_caching_note": "Off by default: the stock vLLM XPU prefix-cache path is unverified on this stack. --cache on auto-arms INK2_RING_PREFIX_CACHE=1 \u2014 the verified exact-tail single-slot ring cache (cookbook v1.22.0) \u2014 when the patched venv is detected at 1 slot; unpatched or multi-slot stays off with a warning.",
           "speculative": {
             "method": "dspark",
             "num_speculative_tokens": 7
@@ -1679,7 +2275,7 @@
             "quant": "Native NVFP4 (L0-19) / MXFP8 (L20-23) + BF16 dense/KV (~18.4 GB)"
           },
           "recipe_ver": "2026-11-24",
-          "recipe_note": "Requires local vllm_venv (vLLM XPU + vllm-inkling2-xpu + PR #69186; optional INK2_CUTLASS_MOE=1). Patched-venv accelerators auto-arm on detection: INK2_HYBRID_PREFIX_SDPA=1 when plugin sources read it, INK2_ESIMD_DECODE_ATTN=1 (+SWA_SPLITS=16, FULL_SPLITS=128) when _inkling_esimd_attn_xe2*.so is installed; stock venvs keep stock Triton — force or disable any flag via env. --cache on also auto-arms INK2_RING_PREFIX_CACHE=1 (exact-tail single-slot ring prefix cache, cookbook v1.22.0: 50×–236× warm TTFT) when the venv carries ring_prefix_worker.py plus the kv_cache_manager hook and slots=1; otherwise prefix caching stays on the unverified stock path with a warning. See cookbook docs/inkling2-mini/INKLING2-MINI-VLLM-XPU.md.",
+          "recipe_note": "Requires local vllm_venv (vLLM XPU + vllm-inkling2-xpu + PR #69186; optional INK2_CUTLASS_MOE=1). Patched-venv accelerators auto-arm on detection: INK2_HYBRID_PREFIX_SDPA=1 when plugin sources read it, INK2_ESIMD_DECODE_ATTN=1 (+SWA_SPLITS=16, FULL_SPLITS=128) when _inkling_esimd_attn_xe2*.so is installed; stock venvs keep stock Triton \u2014 force or disable any flag via env. --cache on also auto-arms INK2_RING_PREFIX_CACHE=1 (exact-tail single-slot ring prefix cache, cookbook v1.22.0: 50\u00d7\u2013236\u00d7 warm TTFT) when the venv carries ring_prefix_worker.py plus the kv_cache_manager hook and slots=1; otherwise prefix caching stays on the unverified stock path with a warning. See cookbook docs/inkling2-mini/INKLING2-MINI-VLLM-XPU.md.",
           "recipe_recommended": true
         }
       }
@@ -1690,11 +2286,11 @@
       "family": "Caveling 2 Mini",
       "arch": "Looped MoE 26.4B (3.4B/5.4B active)",
       "brand": "caveman-so",
-      "blurb": "Concise-reasoning fine-tune of Inkling 2 Mini (168 BF16 attention tensors updated; native NVFP4/MXFP8 experts & DSpark k=7 drafter preserved) on ONE 32 GB B70: 92.7→71.2 tok/s decode @ 0–64K (effort=0.9, 10/12 non-empty), 97.8–102.1 tok/s @ effort=0.2, 8/8 quality+Vision PASS.",
-      "badge": "CONCISE INKLING 2 · NATIVE NVFP4/MXFP8",
+      "blurb": "Concise-reasoning fine-tune of Inkling 2 Mini (168 BF16 attention tensors updated; native NVFP4/MXFP8 experts & DSpark k=7 drafter preserved) on ONE 32 GB B70: 92.7\u219271.2 tok/s decode @ 0\u201364K (effort=0.9, 10/12 non-empty), 97.8\u2013102.1 tok/s @ effort=0.2, 8/8 quality+Vision PASS.",
+      "badge": "CONCISE INKLING 2 \u00b7 NATIVE NVFP4/MXFP8",
       "tags": [
         {
-          "t": "1× B70",
+          "t": "1\u00d7 B70",
           "c": "green"
         },
         {
@@ -1706,7 +2302,7 @@
           "c": "violet"
         }
       ],
-      "subtitle": "26.4B Looped MoE • Concise-Reasoning Inkling 2 • 1× B70",
+      "subtitle": "26.4B Looped MoE \u2022 Concise-Reasoning Inkling 2 \u2022 1\u00d7 B70",
       "chips": [
         "LLM",
         "MoE",
@@ -1715,7 +2311,7 @@
         "~18 GB"
       ],
       "recommended_engine": "vllm",
-      "recommendation": "Verified 1× B70 drop-in replacement for Inkling 2 Mini (2026-12-01, rev 682ec7d2): vLLM XPU + vllm-inkling2-xpu + PR #69186 + CUTLASS Xe2 + ESIMD + Hybrid SDPA + DSpark k=7 (92.7/86.0/67.2/71.2 tok/s decode @ 0/8/32/64K effort=0.9 with 10/12 non-empty answers; 97.8/102.1 tok/s @ effort=0.2; 8/8 arithmetic/code/tool-call/32K+64K needle/Vision OCR PASS).",
+      "recommendation": "Verified 1\u00d7 B70 drop-in replacement for Inkling 2 Mini (2026-12-01, rev 682ec7d2): vLLM XPU + vllm-inkling2-xpu + PR #69186 + CUTLASS Xe2 + ESIMD + Hybrid SDPA + DSpark k=7 (92.7/86.0/67.2/71.2 tok/s decode @ 0/8/32/64K effort=0.9 with 10/12 non-empty answers; 97.8/102.1 tok/s @ effort=0.2; 8/8 arithmetic/code/tool-call/32K+64K needle/Vision OCR PASS).",
       "recipes": {
         "vllm": {
           "kind": "vllm-native",
@@ -1733,14 +2329,14 @@
           "ctx": 106496,
           "ctx_safe": 90112,
           "ctx_max": 524288,
-          "ctx_note": "Same Inkling 2 Mini SWA/KV geometry: 106K DSpark @ mbt=2048 BF16 KV (163K @ mbt=1024); fp8 KV ~2× (up to 256K DSpark / 512K no-spec @ mbt=1024). vision:true serves images (default ctx 81,920 BF16 / 163,840 fp8). Use --no-mtp for max no-spec context on 1× B70.",
+          "ctx_note": "Same Inkling 2 Mini SWA/KV geometry: 106K DSpark @ mbt=2048 BF16 KV (163K @ mbt=1024); fp8 KV ~2\u00d7 (up to 256K DSpark / 512K no-spec @ mbt=1024). vision:true serves images (default ctx 81,920 BF16 / 163,840 fp8). Use --no-mtp for max no-spec context on 1\u00d7 B70.",
           "batched_tokens": 2048,
           "max_num_seqs": 1,
           "gmu": 0.93,
           "swa_mbt_profiles": true,
           "power": 230,
           "prefix_caching": false,
-          "prefix_caching_note": "Off by default: the stock vLLM XPU prefix-cache path is unverified on this stack. --cache on auto-arms INK2_RING_PREFIX_CACHE=1 — the verified exact-tail single-slot ring cache (cookbook v1.22.0) — when the patched venv is detected at 1 slot; unpatched or multi-slot stays off with a warning.",
+          "prefix_caching_note": "Off by default: the stock vLLM XPU prefix-cache path is unverified on this stack. --cache on auto-arms INK2_RING_PREFIX_CACHE=1 \u2014 the verified exact-tail single-slot ring cache (cookbook v1.22.0) \u2014 when the patched venv is detected at 1 slot; unpatched or multi-slot stays off with a warning.",
           "speculative": {
             "method": "dspark",
             "num_speculative_tokens": 7
@@ -1757,7 +2353,7 @@
             "--tool-call-parser",
             "inkling"
           ],
-          "perf": "1× B70 (230 W, FP8 KV + CUTLASS Xe2 + ESIMD + Hybrid SDPA + DSpark k=7, mbt=1024, u=0.80 display-card, n=3 cold cache, 2026-12-01): effort=0.9 (temp=1.0, top_p=1.0, 2048 out) — 92.74 / 86.04 / 67.24 / 71.21 tok/s decode (acc 3.04 / 2.88 / 2.36 / 2.60; 2.42–3.41 J/tok; 10/12 non-empty) & 2,911 / 2,771 / 2,539 tok/s cold prefill @ 8K/32K/64K (TTFT 0.22 / 3.19 / 14.10 / 25.85 s; TTFA 22.3–54.5 s); effort=0.2 finished answers — 97.81 tok/s @ 0K (TTFA 16.45 s, acc 3.17, 3/3 stop) & 102.08 tok/s @ 8K (TTFA 23.17 s, acc 3.43, 2,968 tok/s cold in). 8/8 deterministic quality PASS (arith, JSON, Python code, Inkling tool call @ 192.3 tok/s, 32K & 64K needles @ 144 tok/s, Vision OCR+count @ 0.45 s TTFT / 144.2 tok/s).",
+          "perf": "1\u00d7 B70 (230 W, FP8 KV + CUTLASS Xe2 + ESIMD + Hybrid SDPA + DSpark k=7, mbt=1024, u=0.80 display-card, n=3 cold cache, 2026-12-01): effort=0.9 (temp=1.0, top_p=1.0, 2048 out) \u2014 92.74 / 86.04 / 67.24 / 71.21 tok/s decode (acc 3.04 / 2.88 / 2.36 / 2.60; 2.42\u20133.41 J/tok; 10/12 non-empty) & 2,911 / 2,771 / 2,539 tok/s cold prefill @ 8K/32K/64K (TTFT 0.22 / 3.19 / 14.10 / 25.85 s; TTFA 22.3\u201354.5 s); effort=0.2 finished answers \u2014 97.81 tok/s @ 0K (TTFA 16.45 s, acc 3.17, 3/3 stop) & 102.08 tok/s @ 8K (TTFA 23.17 s, acc 3.43, 2,968 tok/s cold in). 8/8 deterministic quality PASS (arith, JSON, Python code, Inkling tool call @ 192.3 tok/s, 32K & 64K needles @ 144 tok/s, Vision OCR+count @ 0.45 s TTFT / 144.2 tok/s).",
           "download": {
             "kind": "snapshot",
             "repo": "caveman-so/caveling-2-mini",

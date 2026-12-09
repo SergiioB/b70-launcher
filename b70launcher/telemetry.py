@@ -96,7 +96,7 @@ LOAD_PHASES = [
     ("compiling kernels", r"torch\.compile|compil(ing|ation)|jit|kernel build"),
     ("graph capture", r"captur|cuda ?graph|xpu graph|cudagraph|graph batch"),
     ("warmup", r"warm[- ]?up|warming"),
-    ("serving", r"uvicorn running|application startup complete|srv\s+startup|start the main server"),
+    ("serving", r"uvicorn running|application startup complete|srv\s+startup|start the main server|\[http\] Listening on"),
 ]
 
 

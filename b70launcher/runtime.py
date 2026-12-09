@@ -1178,6 +1178,16 @@ def servers_snapshot():
         if ready and time.time() - e.get("_metrics_ts", 0) > 3:
             from .telemetry import _account_engine
             _account_engine(e["id"], e, time.time())
+        if ready and e.get("kind") == "xeserve" and time.time() - e.get("_probe_ts", 0) > 15:
+            # what this xe-serve build serves (/health) and which protocols it
+            # advertises (/v1/capabilities); asked outside the lock, and a build
+            # without the capabilities route answers an unknown document
+            from .xeserve_api import probe
+            health, caps = probe(e["port"])
+            with LOCK:
+                if RUNNING.get(e["id"]) is e:
+                    e["health"], e["capabilities"] = health, caps
+                    e["_probe_ts"] = time.time()
     if changed:
         persist_state()
     with LOCK:

@@ -31,7 +31,7 @@ import urllib.request
 from pathlib import Path
 
 from b70launcher import hardware, launch_errors
-from b70launcher.builders.common import default_gpus
+from b70launcher.builders.common import ctx_fit, default_gpus, max_ctx
 from b70launcher.paths import VERSION as CLI_VERSION
 API_TIMEOUT = 15
 # /api/stop waits for the container to exit: two docker commands of up to 60 s
@@ -596,17 +596,34 @@ def human_gb(mib):
 
 
 def human_ctx(n):
-    """131072 -> '128K'; values that are not whole K keep their digits."""
+    """131072 -> '128K', 1048576 -> '1M'; values that are not whole K keep their digits."""
     try:
         n = int(n)
-        return f"{n // 1024}K" if n % 1024 == 0 else f"{n:,}"
     except (TypeError, ValueError):
         return "-"
+    if n >= 1048576 and n % 1048576 == 0:
+        return f"{n // 1048576}M"
+    return f"{n // 1024}K" if n % 1024 == 0 else f"{n:,}"
 
 
 def validated_ctx(rec):
     """Context the UI preselects: the recipe's validated `ctx_safe`, else `ctx`."""
     return rec.get("ctx_safe") or rec.get("ctx")
+
+
+def fit_ctx(rec, gpus, pf):
+    """The context a recipe's `ctx_fit` table gives for exactly these cards
+    (a tier recipe lists one per card set), else None. `pf` is the preflight."""
+    devices = (pf or {}).get("devices") or []
+    chosen = [devices[g] for g in (gpus or []) if isinstance(g, int) and g < len(devices)]
+    fit = ctx_fit(rec, chosen)
+    return fit[0] if fit else None
+
+
+def _pretty_topology(key):
+    """`2xb70` -> `2× B70`."""
+    count, _, card = key.partition("x")
+    return f"{count}× {card.upper()}"
 
 
 def fmt_dur(s):
@@ -853,7 +870,7 @@ def _detect_map(client):
 # ── model views: one row per model, shared by `list` and the picker ──────
 
 ENGINE_SHORT = {"openvino": "OpenVINO", "vllm": "vLLM", "llamacpp": "llama.cpp",
-                "exl3": "EXL3", "strata": "Strata"}  # same words as the desktop app
+                "exl3": "EXL3", "strata": "Strata", "xeserve": "xe-serve"}  # same words as the desktop app
 STATE_PAINT = {"run": lambda s: bold(green(s)), "ready": green, "download": cyan,
                "need": yellow, "setup": yellow, "none": dim, "hold": dim}
 STATE_WIDTH = 13  # "setup needed" / "needs 2 GPUs" fit
@@ -992,6 +1009,38 @@ def cmd_list(g, a):
     return 0
 
 
+def _option_lines(rec):
+    """What a recipe's optional switches cost, as the recipe states them —
+    the same numbers the plan, the app and `--help` show."""
+    out = []
+    if rec.get("tier"):
+        alias = " (also serves {})".format(", ".join(rec["tier_aliases"])) if rec.get("tier_aliases") else ""
+        out.append(f"tier {rec['tier']}{alias}")
+    table = {k: v for k, v in (rec.get("ctx_fit") or {}).items() if isinstance(v, int)}
+    if table:
+        safe = rec.get("ctx_fit_safe") or {}
+        cells = []
+        for key, value in table.items():
+            low = safe.get(key)
+            cells.append(f"{_pretty_topology(key)} {human_ctx(value)}" + (f" ({human_ctx(low)} with room to spare)" if low else ""))
+        out.append("context by card set, a VRAM fit: " + " · ".join(cells))
+    cost = rec.get("vision_cost") or {}
+    if rec.get("vision_supported"):
+        on = "on" if rec.get("vision") else "off"
+        out.append(f"vision encoder: optional ({on} by default; --vision [PATH], --no-vision)"
+                   + (f" — {cost['note']}" if cost.get("note") else ""))
+    loop = rec.get("loop") or {}
+    if loop:
+        depths = " or ".join(str(d) for d in loop.get("depths") or [])
+        note = f"; recommended on this tier" if loop.get("recommended") else ""
+        out.append(f"looped adapter: optional (--loop [DIR], --loop-depth {depths}), about {loop.get('vram_mib')} MiB "
+                   f"of VRAM{note}")
+    if rec.get("reasoning_effort_options"):
+        out.append(f"thinking effort: {' | '.join(rec['reasoning_effort_options'])} "
+                   f"(default {rec.get('reasoning_effort')}; --reasoning-effort)")
+    return out
+
+
 def cmd_show(g, a):
     c = daemon_client(g)
     st = c.get("/api/state")
@@ -1014,6 +1063,10 @@ def cmd_show(g, a):
     for line in (model.get("blurb"), model.get("recommendation")):
         if line:
             print(dim(wrap(line, "  ")))
+    for link in model.get("links") or []:
+        url = str(link.get("url") or "")
+        if url.startswith("https://"):
+            print(f"  {dim(str(link.get('label') or url) + ':')} {cyan(url)}")
     print()
     for eng, rec in model.get("recipes", {}).items():
         if a.engine and eng != a.engine:
@@ -1037,6 +1090,8 @@ def cmd_show(g, a):
         for note in (rec.get("ctx_note"), rec.get("perf")):
             if note:
                 print(dim(wrap(note, "    ")))
+        for line in _option_lines(rec):
+            print(dim(wrap(line, "    ")))
         print(f"    artifact: {dmark}")
         needs = det.get("needs") or []
         if needs and not det.get("detected"):
@@ -1267,10 +1322,11 @@ def _interactive_launch_opts(st, model, engine, recipe, a, c=None):
 
     # 2. Context size selection
     if a.ctx is None:
-        def_ctx = int(validated_ctx(recipe) or 32768)
-        max_ctx = int(recipe.get("ctx_max") or max(def_ctx, 131072))
-        presets = sorted({p for p in (8192, 16384, 32768, 65536, 98304, 131072, 196608, 262144, def_ctx, max_ctx)
-                          if 512 <= p <= max_ctx})
+        chosen = parse_gpus(a.gpus) or default_gpus(recipe, pf)
+        def_ctx = int(fit_ctx(recipe, chosen, pf) or validated_ctx(recipe) or 32768)
+        ctx_limit = max_ctx(recipe)
+        presets = sorted({p for p in (8192, 16384, 32768, 65536, 98304, 131072, 196608, 262144, def_ctx, ctx_limit)
+                          if 512 <= p <= ctx_limit})
         preset_str = " / ".join(human_ctx(p) for p in presets)
         def_ctx_str = human_ctx(def_ctx)
         raw_ctx = _ask(f"{bold('context')} {dim('(' + preset_str + ')')} [{dim(def_ctx_str)}]{bold(':')} ")
@@ -1325,7 +1381,7 @@ def _interactive_confirm(g, c, st, matches, model, engine, recipe, a):
         st = c.get("/api/state")
 
     gpus = parse_gpus(a.gpus) or default_gpus(recipe, pf)
-    ctx = a.ctx or validated_ctx(recipe)
+    ctx = a.ctx or fit_ctx(recipe, gpus, pf) or validated_ctx(recipe)
     port = a.port or _free_engine_port(st, 8000)
     print(f"\n  {bold('Launch ' + name)} · {engine_name(recipes, engine)}"
           f" · {'GPUs' if len(gpus) > 1 else 'GPU'} {','.join(map(str, gpus))}"
@@ -1370,7 +1426,7 @@ def _print_plan(out, a):
     endpoint = out.get("endpoint") or f"http://127.0.0.1:{a.port or 8000}/v1"
     print(f"    endpoint  {cyan(endpoint)}")
     if out.get("ctx"):
-        print(f"    ctx       {out['ctx']:,}")
+        print(f"    ctx       {out['ctx']:,}  {dim('· ' + str(out.get('ctx_source') or ''))}")
     _print_isolation(out.get("isolation"), "    runs      ")
     for w in out.get("warnings") or []:
         print(f"    {WARN} {yellow(w)}")
@@ -1552,19 +1608,23 @@ def cmd_launch(g, a):
         cfg["engine"] = engine
         model_disp = model.get("name", model["id"])
 
+    effort = getattr(a, "reasoning_effort", None)
+    if effort == "off" and recipe.get("kind") != "xeserve":
+        effort = "none"  # the word the other engines' settings use
     for k, v in (("ctx", a.ctx), ("port", a.port), ("slots", a.slots),
                  ("kv", a.kv), ("power", a.power), ("prefill", getattr(a, "prefill", None)),
                  ("cache", getattr(a, "cache", None)),
-                 ("reasoning_effort", getattr(a, "reasoning_effort", None)),
-                 ("vision", getattr(a, "vision", None))):
+                 ("reasoning_effort", effort),
+                 ("vision", getattr(a, "vision", None)),
+                 ("loop", getattr(a, "loop", None)), ("loop_depth", getattr(a, "loop_depth", None))):
         if v is not None:
             cfg[k] = v
     if a.ctx is None and recipe.get("ctx_safe"):
         cfg["ctx"] = recipe["ctx_safe"]  # same validated context the UI preselects
-    max_ctx = 350000 if recipe.get("kind") == "xestrata" else 262144
+    ctx_limit = max_ctx(recipe)
     for name, val, lo, hi in (("port", a.port, 1, 65535),
                               ("slots", a.slots, 1, 128),
-                              ("ctx", a.ctx, 512, max_ctx)):
+                              ("ctx", a.ctx, 512, ctx_limit)):
         if val is not None and not lo <= val <= hi:
             die(f"--{name} {val} out of range ({lo}–{hi})", code=2)
     gpus = parse_gpus(a.gpus)
@@ -2397,9 +2457,10 @@ def cmd_env(g, a):
     return 0
 
 
-AGENT_CLIENTS = ("pi", "omp", "droid", "codex", "deepseek")
+AGENT_CLIENTS = ("pi", "omp", "droid", "codex", "deepseek", "claude", "opencode", "aider", "cline")
 CLIENT_LABELS = {"pi": "Pi", "omp": "OMP", "droid": "Droid", "codex": "Codex",
-                 "deepseek": "DeepSeek", "webui": "Web UI", "none": "No app"}
+                 "deepseek": "DeepSeek", "claude": "Claude Code", "opencode": "opencode",
+                 "aider": "Aider", "cline": "Cline", "webui": "Web UI", "none": "No app"}
 
 
 def cmd_agent(g, a):
@@ -2431,10 +2492,15 @@ def cmd_agent(g, a):
         return 0
     if out.get("opened"):
         print(f"{OK} opened {label} on {bold(ent['id'])}")
+    elif out.get("printed"):
+        print(f"{DOT} {label} takes its settings in its own panel — paste these:")
     else:
         print(f"{DOT} {label} was not opened — run this line yourself:")
     if out.get("line"):
-        print(f"  {out['line']}")
+        for line in str(out["line"]).splitlines():
+            print(f"  {line}")
+    if out.get("note"):
+        print(f"  {dim(out['note'])}")
     return 0
 
 
@@ -2811,8 +2877,8 @@ download open ui env agent usage tokens storage disk rm storage-rm doctor scan v
             models=$(b70 list --json 2>/dev/null | python3 -c \
                 'import json,sys; print(" ".join(m["id"] for m in json.load(sys.stdin)["models"]))' 2>/dev/null)
             COMPREPLY=( $(compgen -W "$models" -- "$cur") ) ;;
-        agent) COMPREPLY=( $(compgen -W "pi omp droid codex deepseek" -- "$cur") ) ;;
-        stop|logs|test|env|open|pi|omp|droid|codex|deepseek)
+        agent) COMPREPLY=( $(compgen -W "pi omp droid codex deepseek claude opencode aider cline" -- "$cur") ) ;;
+        stop|logs|test|env|open|pi|omp|droid|codex|deepseek|claude|opencode|aider|cline)
             local rids
             rids=$(b70 status --json 2>/dev/null | python3 -c \
                 'import json,sys; print(" ".join(e["id"] for e in json.load(sys.stdin)["running"]))' 2>/dev/null)
@@ -2821,7 +2887,9 @@ download open ui env agent usage tokens storage disk rm storage-rm doctor scan v
         rm|storage-rm) COMPREPLY=( $(compgen -W "--suggested --dry-run --trash --permanent -y --json" -- "$cur") ) ;;
         --kind) COMPREPLY=( $(compgen -W "models images partials" -- "$cur") ) ;;
         --sort) COMPREPLY=( $(compgen -W "size name last kind" -- "$cur") ) ;;
-        -e|--engine) COMPREPLY=( $(compgen -W "openvino vllm llamacpp exl3 strata xestrata" -- "$cur") ) ;;
+        -e|--engine) COMPREPLY=( $(compgen -W "openvino vllm llamacpp exl3 strata xestrata xeserve" -- "$cur") ) ;;
+        --effort|--reasoning-effort) COMPREPLY=( $(compgen -W "off none low medium high xhigh" -- "$cur") ) ;;
+        --loop-depth) COMPREPLY=( $(compgen -W "2 3" -- "$cur") ) ;;
         --kv) COMPREPLY=( $(compgen -W "q8_0 q5_0/q4_1 q8_0/q4_1 f16 fp8 int8" -- "$cur") ) ;;
         --prefill) COMPREPLY=( $(compgen -W "int8 fp16" -- "$cur") ) ;;
         --cache) COMPREPLY=( $(compgen -W "on off" -- "$cur") ) ;;
@@ -2851,6 +2919,10 @@ quick start
   b70 stop <rid> · b70 down      stop an engine, or the whole daemon
 every launch flag maps 1:1 to the recipe API: --ctx --port --slots --kv --prefill --cache
 --gpus 0|1|0,1 --power --mtp/--no-mtp --docker/--native --extra --env K=V
+xe-serve recipes (no Docker): --effort off|low|high|xhigh --vision [PATH]/--no-vision --loop [DIR] --loop-depth 2|3
+  its vision encoder costs about 1.0 GiB of VRAM (851.8 MiB weights + ~0.15 GiB scratch): ~44K tokens
+  less context on 1x B70, nothing at 1M on 2x B70; the looped adapter costs +22.8 MiB
+native engines (llama.cpp, vLLM venv, XeStrata, xe-serve) need no Docker
 """
 
 
@@ -2915,7 +2987,7 @@ def build_parser():
 
     s = add("launch", help="launch a recipe (or an interactive picker)")
     s.add_argument("model", nargs="?", help="model id/name, or a path to a .gguf/IR artifact")
-    s.add_argument("-e", "--engine", help="openvino | vllm | llamacpp | exl3 | strata")
+    s.add_argument("-e", "--engine", help="openvino | vllm | llamacpp | exl3 | strata | xestrata | xeserve")
     s.add_argument("--path", help="custom artifact path (must be under a scan root)")
     s.add_argument("-c", "--ctx", type=parse_ctx,
                    help="context tokens, e.g. 64K or 65536 (default: the recipe's validated context)")
@@ -2934,13 +3006,28 @@ def build_parser():
     mtp.add_argument("--no-mtp", dest="mtp", action="store_false",
                      help="disable MTP speculative decoding")
     s.add_argument("--effort", "--reasoning-effort", dest="reasoning_effort",
-                   choices=["none", "low", "medium", "high", "xhigh"],
-                   help="default reasoning/thinking effort level: none | low | medium | high | xhigh")
+                   choices=["off", "none", "low", "medium", "high", "xhigh"],
+                   help="default reasoning/thinking effort level: off | none | low | medium | high | xhigh "
+                        "(xe-serve takes off | low | high | xhigh and defaults to high; off is its --no-think)")
     vis = s.add_mutually_exclusive_group()
-    vis.add_argument("--vision", dest="vision", action="store_true", default=None,
-                     help="enable vision encoder (multimodal image support)")
+    vis.add_argument("--vision", dest="vision", action="store", nargs="?", const=True, default=None,
+                     metavar="PATH",
+                     help="enable the vision encoder (xe-serve: its 27-layer BF16 ViT adds about 1.0 GiB of "
+                          "VRAM - 851.8 MiB of weights + about 0.15 GiB of scratch - which is about 44K "
+                          "tokens less context on 1x B70 and costs nothing at 1M on 2x B70; PATH is the "
+                          "encoder checkpoint, else the xeserve_vision setting)")
     vis.add_argument("--no-vision", dest="vision", action="store_false",
                      help="disable vision encoder (text-only mode)")
+    lp = s.add_mutually_exclusive_group()
+    lp.add_argument("--loop", dest="loop", action="store", nargs="?", const=True, default=None,
+                    metavar="DIR",
+                    help="xe-serve: experimental third-party Looped-Qwen4 add-on (layers 12-27 run 2-3x/token; "
+                         "adds ~0.2 GiB + 16.5 KiB/tok VRAM at T=3 and halves decode speed; install via "
+                         "`xe-serve addon install loop`). DIR is its folder, else auto-discovered")
+    lp.add_argument("--no-loop", dest="loop", action="store_false",
+                    help="serve without the looped adapter")
+    s.add_argument("--loop-depth", type=int, choices=(2, 3), metavar="N",
+                   help="xe-serve: looped-adapter passes, 2 or 3 (default: the adapter's own, 3; needs --loop)")
     dk = s.add_mutually_exclusive_group()
     dk.add_argument("--docker", dest="use_docker", action="store_true", default=None,
                     help="force the container path")
@@ -3021,7 +3108,8 @@ def build_parser():
     s.set_defaults(fn=cmd_env)
 
     s = add("agent", help="open a coding agent on a running model")
-    s.add_argument("client", choices=AGENT_CLIENTS, help=" | ".join(AGENT_CLIENTS))
+    s.add_argument("client", choices=AGENT_CLIENTS,
+                   help=" | ".join(AGENT_CLIENTS) + "  (cline prints the settings to paste into its panel)")
     s.add_argument("rid", nargs="?", help="server id, model name, or port (default: the only running one)")
     s.set_defaults(fn=cmd_agent)
 

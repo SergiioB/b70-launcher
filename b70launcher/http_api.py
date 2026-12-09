@@ -102,7 +102,7 @@ def _settings(cfg):
         values['models_dir'] = str(p)
     if 'open_with' in cfg:
         if cfg['open_with'] not in harness.CLIENT_IDS:
-            raise ValueError('Choose Pi, OMP, Droid, Codex, DeepSeek, Web UI or no client.')
+            raise ValueError(harness.CHOOSE_MESSAGE)
         values['open_with'] = cfg['open_with']
     for key in ('sync_clients', 'meter_clients'):
         if key in cfg:
@@ -136,11 +136,33 @@ def _with_default_gpus(cfg):
     return dict(cfg, gpus=common.default_gpus(recipe, runtime.preflight()))
 
 
+def _harness_fields(cfg, built):
+    """The client line for a plan or a launch's answer. An agent that cannot
+    talk to this engine (Claude Code on an engine without the Anthropic
+    Messages API) is reported in `harness_error`; the launch itself is not
+    refused, since the server may well be used through other clients."""
+    client = cfg.get('harness') or catalog.SETTINGS.get('open_with', 'pi')
+    port = cfg.get('port') or built.get('port') or 8000
+    problem = harness.protocol_problem(client, built, port)
+    if problem:
+        return {'harness_error': problem}
+    out = {}
+    note = harness.protocol_note(client, built, port)
+    if note:
+        out['harness_note'] = note
+    out['harness_line'] = harness.harness_line(cfg, built)
+    return out
+
+
 def _preview(cfg):
     cfg = _with_default_gpus(dict(cfg, dry_run=True))
     built = builders.build(cfg)
     if not built.get('error'):
-        built['harness_line'] = harness.harness_line(cfg, built)
+        built.update(_harness_fields(cfg, built))
+        # a plan is read before anything starts: say here what the agent cannot do
+        for key in ('harness_error', 'harness_note'):
+            if built.get(key):
+                built.setdefault('warnings', []).append(built[key])
     return built
 
 
@@ -151,7 +173,7 @@ def _launch(cfg):
         return built, 400  # build() attaches error_code/title/next step when it knows the cause
     if cfg.get('dry_run'):
         runtime.launch(cfg, built)
-        built['harness_line'] = harness.harness_line(cfg, built)
+        built.update(_harness_fields(cfg, built))
         built['id'] = built['rid']
         return built, 200
     hardware.invalidate_clients()
@@ -216,7 +238,7 @@ def _launch(cfg):
         return launch_errors.error_body(exc, id=built['rid']), 409
     except ValueError as exc:
         return {'error': str(exc), 'id': built['rid']}, 409
-    return {'id': rid, 'status': 'starting', 'harness_line': harness.harness_line(cfg, built),
+    return {'id': rid, 'status': 'starting', **_harness_fields(cfg, built),
             'isolation': built.get('isolation')}, 200
 
 

@@ -23,7 +23,7 @@ from . import paths
 from .locks import LOCK, USAGE_LOCK
 from . import requestlog, runtime
 
-CLIENTS = ("pi", "omp", "droid", "codex", "deepseek", "other")
+CLIENTS = ("pi", "omp", "droid", "codex", "deepseek", "claude", "opencode", "aider", "other")
 NATIVE_RESPONSES = {"vllm", "llamacpp", "exl3"}
 MAX_BODY = 32 << 20
 USAGE_FILE = paths.DATA / "client-usage.json"
@@ -264,6 +264,33 @@ def _usage_tokens(usage):
     return int(tin), int(tout)
 
 
+def _apply_effort(entry, req):
+    """A launch's own reasoning effort (``--reasoning-effort``), for a request
+    that names none.
+
+    xe-serve takes the effort per request and has no start flag for it on every
+    build, so the launcher supplies the launch's choice as the default here.
+    Only an xe-serve launch that named one is touched, and never a request
+    that brings its own effort or thinking switch: a client's explicit choice
+    still wins."""
+    if entry.get("kind") != "xeserve" or not isinstance(req, dict):
+        return req
+    raw = (entry.get("cfg") or {}).get("reasoning_effort")
+    if not raw:
+        return req
+    from .builders.xeserve import EFFORT_LEVELS
+    effort = EFFORT_LEVELS.get(str(raw).strip().lower())
+    if not effort:
+        return req
+    kwargs = req.get("chat_template_kwargs")
+    kwargs = kwargs if isinstance(kwargs, dict) else {}
+    named = any(req.get(key) is not None for key in ("reasoning_effort", "reasoning", "enable_thinking"))
+    named = named or kwargs.get("reasoning_effort") is not None or kwargs.get("enable_thinking") is not None
+    if not named:
+        req["reasoning_effort"] = effort
+    return req
+
+
 def _chat(handler, client, entry, path, req):
     stream = bool(req.get("stream"))
     injected = False
@@ -272,6 +299,7 @@ def _chat(handler, client, entry, path, req):
         if not opts.get("include_usage"):
             req["stream_options"] = dict(opts, include_usage=True)
             injected = True
+    req = _apply_effort(entry, req)
     body = json.dumps(req).encode()
     try:
         conn, resp = _upstream(entry, "POST", path, body)
@@ -380,6 +408,7 @@ def _responses_translated(handler, client, entry, req):
     from .responses_translate import ChatToResponsesStream, chat_completion_to_response, responses_to_chat
     model = entry.get("served_name") or req.get("model") or ""
     chat, tool_types = responses_to_chat(req, model)
+    chat = _apply_effort(entry, chat)
     try:
         conn, resp = _upstream(entry, "POST", "/v1/chat/completions", json.dumps(chat).encode())
     except OSError as exc:

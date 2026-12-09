@@ -13,6 +13,8 @@
   "strata_data": "",
   "strata_hy4_root": "",
   "xestrata_root": "",
+  "xeserve_bin": "",
+  "xeserve_vision": "",
   "pcie_links": {},
   "vllm_kv_options": [
     "recipe default",
