@@ -1882,7 +1882,7 @@
             "2048"
           ],
           "power": 230,
-          "recipe_ver": "2026-12-05",
+          "recipe_ver": "2026-12-09",
           "download": {
             "kind": "snapshot",
             "repo": "SergiioB/Qwen4-35B-A3B-XeBit4.9",
@@ -1898,7 +1898,9 @@
             "1xb60": 98304,
             "1xb70": 327680
           },
-          "recipe_recommended": true
+          "recipe_recommended": true,
+          "perf": "1\u00d7 Arc Pro B70, XeBit4.9, measured on xe-serve v0.10.0 (CHANGELOG receipts, ndiff = 0 vs serial): 11,850.5 tok/s prefill @ 8K, 10,782.7 @ 32K, 8,789.3 @ 128K (int8 KV); 125.1 tok/s serial decode @ 8K, 122.5 @ 32K; 185.8 tok/s with the 1207 MTP head at k=3; 403.7\u2013414.8 tok/s with DFlash-2 k=7 (serve with --dflash). 2\u00d7 B70 (--tp 2), xe-serve v0.11.0: 13,109.5 tok/s prefill @ 8,820 tokens. The launcher's default MTP k=1 launch was not re-measured; other tiers and cards are not claimed here.",
+          "recipe_note": "Speeds on this recipe now cite the xe-serve v0.10.0 and v0.11.0 receipts. xe-serve v0.11.1 is the current release: update the binary with git pull --ff-only && ./install.sh --install-bin."
         }
       }
     },
